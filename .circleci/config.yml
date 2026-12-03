@@ -7,7 +7,7 @@ parameters:
     default: "userdebug"
   build_jobs:
     type: integer
-    default: 8
+    default: 4
   clean_debug_symbols:
     type: boolean
     default: true
@@ -15,8 +15,8 @@ parameters:
 jobs:
   build-crdroid17:
     machine:
-      image: ubuntu-2204:current
-    resource_class: xlarge
+      image: ubuntu-2404:current
+    resource_class: large.gen2
     working_directory: ~/meta
     environment:
       BUILD_VARIANT: "<< pipeline.parameters.build_variant >>"

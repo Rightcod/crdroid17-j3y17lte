@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# CircleCI Open Source (xlarge: 8 vCPU, 32 GB RAM, 150 GB SSD, 5h limit)
+# CircleCI Free / Open Source (large.gen2: 4 vCPU, 16 GiB RAM, 150 GB SSD, 5h limit)
 # Orchestrates clean crDroid 17 (Android 17) build for SM-J330F (j3y17lte).
 
 META_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORKDIR="${WORKDIR:-${HOME}/crdroid-17.0}"
 ARTIFACTS_DIR="${ARTIFACTS_DIR:-${HOME}/artifacts}"
 BUILD_VARIANT="${BUILD_VARIANT:-userdebug}"
-BUILD_JOBS="${BUILD_JOBS:-8}"
-SYNC_JOBS="${SYNC_JOBS:-8}"
+BUILD_JOBS="${BUILD_JOBS:-4}"
+SYNC_JOBS="${SYNC_JOBS:-12}"
 CLEAN_DEBUG_SYMBOLS="${CLEAN_DEBUG_SYMBOLS:-true}"
 
 show_disk() {
@@ -53,9 +53,9 @@ prep() {
     sudo apt-get autoremove -y --purge 2>/dev/null || true
     sudo journalctl --vacuum-time=1m 2>/dev/null || true
 
-    echo "[*] Enabling zram in-RAM swap if supported (0 SSD bytes used)..."
+    echo "[*] Enabling 8G zram in-RAM swap if supported (0 SSD bytes used)..."
     if sudo modprobe zram num_devices=1 2>/dev/null; then
-        ZDEV="$(sudo zramctl --find --size 6G --algorithm lz4 2>/dev/null || sudo zramctl --find --size 6G 2>/dev/null || true)"
+        ZDEV="$(sudo zramctl --find --size 8G --algorithm lz4 2>/dev/null || sudo zramctl --find --size 8G 2>/dev/null || true)"
         if [ -n "${ZDEV}" ]; then
             sudo mkswap "${ZDEV}" >/dev/null 2>&1 && sudo swapon -p 100 "${ZDEV}" 2>/dev/null || true
         fi
@@ -64,13 +64,36 @@ prep() {
 
     echo "[*] Installing AOSP / LineageOS / extract-utils build dependencies..."
     sudo apt-get update
+    NCURSES_PKGS=(libncurses-dev)
+    if apt-cache show libncurses5 >/dev/null 2>&1; then
+        NCURSES_PKGS+=(libncurses5 libncurses5-dev lib32ncurses5-dev)
+    else
+        NCURSES_PKGS+=(libncurses6)
+    fi
     sudo apt-get install -y --no-install-recommends \
         bc bison build-essential ccache curl flex g++-multilib gcc-multilib \
-        git git-lfs gnupg gperf imagemagick lib32ncurses5-dev lib32readline-dev \
-        lib32z1-dev libelf-dev liblz4-tool libncurses5 libncurses5-dev \
+        git git-lfs gnupg gperf imagemagick lib32readline-dev \
+        lib32z1-dev libelf-dev liblz4-tool \
         libsdl1.2-dev libssl-dev libxml2 libxml2-utils lzop patchelf \
         pngcrush python-is-python3 python3 rsync schedtool squashfs-tools \
-        unzip xsltproc zip zlib1g-dev
+        unzip xsltproc zip zlib1g-dev "${NCURSES_PKGS[@]}"
+    if ! ldconfig -p | grep -q 'libncurses\.so\.5'; then
+        echo "[*] Installing Ubuntu 22.04 libtinfo5/libncurses5 compatibility libs..."
+        TMP_DEB="$(mktemp -d)"
+        (
+            cd "${TMP_DEB}"
+            POOL_URL="http://security.ubuntu.com/ubuntu/pool/universe/n/ncurses"
+            IDX="$(curl -fsSL "${POOL_URL}/" || true)"
+            TINFO_DEB="$(grep -oE 'libtinfo5_[^"]+amd64\.deb' <<<"${IDX}" | tail -n1 || true)"
+            NCURSES_DEB="$(grep -oE 'libncurses5_[^"]+amd64\.deb' <<<"${IDX}" | tail -n1 || true)"
+            if [ -n "${TINFO_DEB}" ] && [ -n "${NCURSES_DEB}" ]; then
+                curl -fsSLO "${POOL_URL}/${TINFO_DEB}" && \
+                curl -fsSLO "${POOL_URL}/${NCURSES_DEB}" && \
+                sudo apt-get install -y --no-install-recommends "./${TINFO_DEB}" "./${NCURSES_DEB}"
+            fi
+        ) || true
+        rm -rf "${TMP_DEB}"
+    fi
     sudo apt-get clean
     sudo rm -rf /var/lib/apt/lists/*
 
@@ -107,8 +130,8 @@ sync_tree() {
 
     show_disk "after-sync-before-prune"
 
-    echo "[*] Applying Android 17 / Linux 3.18 compatibility patches..."
-    "${META_DIR}/patches/apply_patches.sh" "${WORKDIR}"
+    echo "[*] Applying Android 17 / Linux 3.18 compatibility patches (with Blueprint 16GB RAM limit)..."
+    "${META_DIR}/patches/apply_patches.sh" "${WORKDIR}" --with-lowram-host
 
     if [ -f "${WORKDIR}/device/samsung/j3y17lte/crdroid_j3y17lte.mk" ] && \
        ! grep -q "PRODUCT_MINIMIZE_JAVA_DEBUG_INFO" "${WORKDIR}/device/samsung/j3y17lte/crdroid_j3y17lte.mk"; then

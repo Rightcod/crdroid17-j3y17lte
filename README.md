@@ -15,9 +15,9 @@ chmod +x patches/apply_patches.sh sync_and_build.sh
 
 Ensure `WORKDIR` (defaults to `/mnt/storage/crdroid-17.0`) has sufficient free disk space (`>= 120 GB` recommended for full crDroid 17 `out/` alongside shallow checkout; if building with strict disk budget, set `USE_CCACHE=0` and tune `BUILD_JOBS=4`).
 
-## Free Cloud CI (`$0`, No Credit Card — CircleCI Open Source `xlarge`)
+## Free Cloud CI (`$0`, No Credit Card — CircleCI Free `large.gen2`)
 
-Included: [.circleci/config.yml](.circleci/config.yml) + [.circleci/build_crdroid17.sh](.circleci/build_crdroid17.sh) configured for `ubuntu-2204:current` (`xlarge`: 8 vCPU, 32 GB RAM, 150 GB SSD, 5h limit).
+Included: [.circleci/config.yml](.circleci/config.yml) + [.circleci/build_crdroid17.sh](.circleci/build_crdroid17.sh) configured for `ubuntu-2404:current` (`large.gen2`: 4 vCPU, 16 GiB RAM, 150 GB SSD, 5h limit — supported on CircleCI Free without a card).
 - Reclaims preinstalled VM caches/Docker bloat before sync.
 - Shallow syncs `crdroidandroid/android` `17.0`, applies Linux `3.18` patches, extracts SM-J330F + 64-bit Panfrost blobs, then deletes `.repo`, `.git`, and non-Linux prebuilt payloads.
 - Compiles with `USE_CCACHE=0`, `WITHOUT_CHECK_API=true`, and `CLANG_DEFAULT_DEBUG_LEVEL=debug_level_0` to fit inside `150 GB` and `< 5h`.
