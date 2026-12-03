@@ -53,6 +53,6 @@ echo "[*] Preparing SM-J330F + 64-bit Mesa-Panfrost vendor tree..."
 echo "[*] Starting crDroid 17 build for j3y17lte..."
 set +u
 source build/envsetup.sh
-lunch crdroid_j3y17lte-userdebug
+breakfast j3y17lte userdebug
 mka bacon -j"${BUILD_JOBS}"
 set -u

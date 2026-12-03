@@ -47,12 +47,19 @@ prep() {
         "${HOME}/.rbenv" \
         "${HOME}/.sdkman" \
         "${HOME}/.cache/"* \
+        "${HOME}/.ccache" \
         /opt/circleci/.pyenv \
         /opt/circleci/.nvm \
         /opt/circleci/.rbenv \
         /usr/local/go \
         /usr/local/lib/node_modules \
+        /usr/local/share/boost \
+        /usr/local/share/powershell \
+        /var/cache/* \
         /root/.cache/* || true
+
+    sudo swapoff -a 2>/dev/null || true
+    sudo rm -f /swapfile /swap.img 2>/dev/null || true
 
     if command -v snap >/dev/null 2>&1; then
         for s in $(snap list 2>/dev/null | awk 'NR>1 && $1 != "snapd" {print $1}'); do
@@ -82,12 +89,13 @@ prep() {
         NCURSES_PKGS+=(libncurses6)
     fi
     sudo apt-get install -y --no-install-recommends \
-        bc bison build-essential ccache curl flex g++-multilib gcc-multilib \
+        bc bison build-essential curl flex g++-multilib gcc-multilib \
         git git-lfs gnupg gperf imagemagick lib32readline-dev \
         lib32z1-dev libelf-dev liblz4-tool \
         libsdl1.2-dev libssl-dev libxml2 libxml2-utils lzop patchelf \
         pngcrush python-is-python3 python3 rsync schedtool squashfs-tools \
         unzip xsltproc zip zlib1g-dev "${NCURSES_PKGS[@]}"
+    sudo apt-get purge -y ccache 2>/dev/null || true
     if ! ldconfig -p | grep -q 'libncurses\.so\.5'; then
         echo "[*] Installing Ubuntu 22.04 libtinfo5/libncurses5 compatibility libs..."
         TMP_DEB="$(mktemp -d)"
@@ -115,6 +123,8 @@ prep() {
     git lfs install || true
 
     show_disk "after-prep"
+    echo "=== Top OS dirs ==="
+    sudo du -xh --max-depth=2 / 2>/dev/null | sort -rh | head -n 20 || true
 }
 
 sync_batch() {
@@ -206,6 +216,17 @@ PY
             ! -name "Android.*" ! -name "*.bp" ! -name "*.mk" ! -name "*.json" \
             -exec truncate -s 0 {} + 2>/dev/null || true
     done < <(find "${WORKDIR}/prebuilts" -maxdepth 4 -type d \( -iname "*darwin*" -o -iname "*windows*" \) -print0 2>/dev/null || true)
+
+    for extra in \
+        "${WORKDIR}/prebuilts/remoteexecution-client" \
+        "${WORKDIR}/prebuilts/android-emulator" \
+        "${WORKDIR}/prebuilts/qemu-kernel" \
+        "${WORKDIR}/prebuilts/abi-dumps" \
+        "${WORKDIR}/prebuilts/clang/kernel"; do
+        [ -d "${extra}" ] || continue
+        find "${extra}" -type f -size +256k ! -name "Android.*" ! -name "*.bp" ! -name "*.mk" ! -name "*.json" \
+            -exec truncate -s 0 {} + 2>/dev/null || true
+    done
 }
 
 sync_tree() {
@@ -264,11 +285,44 @@ sync_tree() {
     find "${WORKDIR}" -maxdepth 6 -name ".git" -exec rm -rf {} + 2>/dev/null || true
 
     # Keep directory/file names & build metadata intact (0-byte stubs) so Soong glob/srcs checks never fail.
-    while IFS= read -r -d '' dir; do
-        find "${dir}" -type f -size +256k \
-            ! -name "Android.*" ! -name "*.bp" ! -name "*.mk" ! -name "*.json" \
+    local active_clang default_clang active_rust
+    active_clang="$(python3 "${WORKDIR}/vendor/lineage/tools/get_clang_version.py" 2>/dev/null || true)"
+    default_clang="$(awk -F'"' '/ClangDefaultVersion[[:space:]]*=/{print $2; exit}' "${WORKDIR}/build/soong/cc/config/global.go" 2>/dev/null || true)"
+    active_rust="$(awk -F'"' '/RustDefaultVersion[[:space:]]*=/{print $2; exit}' "${WORKDIR}/build/soong/rust/config/global.go" 2>/dev/null || true)"
+    echo "[*] Preserving host toolchains: clang=[${active_clang} ${default_clang}], rust=[${active_rust}]"
+
+    if [ -n "${active_clang}" ] || [ -n "${default_clang}" ]; then
+        if [ -d "${WORKDIR}/prebuilts/clang/host/linux-x86" ]; then
+            for d in "${WORKDIR}/prebuilts/clang/host/linux-x86"/clang-*; do
+                [ -d "${d}" ] || continue
+                local b
+                b="$(basename "${d}")"
+                if [ "${b}" = "clang-stable" ] || [ "${b}" = "${active_clang}" ] || [ "${b}" = "${default_clang}" ]; then
+                    continue
+                fi
+                find "${d}" -type f -size +256k ! -name "Android.*" ! -name "*.bp" ! -name "*.mk" ! -name "*.json" \
+                    -exec truncate -s 0 {} + 2>/dev/null || true
+            done
+        fi
+    fi
+
+    if [ -n "${active_rust}" ] && [ -d "${WORKDIR}/prebuilts/rust/linux-x86" ]; then
+        for d in "${WORKDIR}/prebuilts/rust/linux-x86"/[0-9]*; do
+            [ -d "${d}" ] || continue
+            [ "$(basename "${d}")" = "${active_rust}" ] && continue
+            find "${d}" -type f -size +256k ! -name "Android.*" ! -name "*.bp" ! -name "*.mk" ! -name "*.json" \
+                -exec truncate -s 0 {} + 2>/dev/null || true
+        done
+    fi
+
+    if [ -d "${WORKDIR}/device/google" ]; then
+        find "${WORKDIR}/device/google" -type f -size +256k ! -name "Android.*" ! -name "*.bp" ! -name "*.mk" ! -name "*.json" \
             -exec truncate -s 0 {} + 2>/dev/null || true
-    done < <(find "${WORKDIR}/prebuilts" -maxdepth 4 -type d \( -iname "*darwin*" -o -iname "*windows*" \) -print0 2>/dev/null || true)
+    fi
+    if [ -d "${WORKDIR}/cts" ]; then
+        find "${WORKDIR}/cts" -type f -size +256k \( -name "*.mp4" -o -name "*.webm" -o -name "*.mkv" -o -name "*.avi" -o -name "*.yuv" \) \
+            -exec truncate -s 0 {} + 2>/dev/null || true
+    fi
 
     show_disk "after-prune"
 }
@@ -321,8 +375,10 @@ build_rom() {
     mkdir -p "${ARTIFACTS_DIR}"
     cd "${WORKDIR}"
 
-    export USE_CCACHE=0
+    rm -rf "${HOME}/.ccache"
+    unset USE_CCACHE CCACHE_DIR CCACHE_EXEC CCACHE_MAXSIZE || true
     export WITHOUT_CHECK_API=true
+    export SKIP_ABI_CHECKS=true
     if [ "${CLEAN_DEBUG_SYMBOLS}" = "true" ]; then
         export CLANG_DEFAULT_DEBUG_LEVEL=debug_level_0
     fi
@@ -341,8 +397,9 @@ build_rom() {
 
     set +u
     source build/envsetup.sh
-    lunch "crdroid_j3y17lte-${BUILD_VARIANT}"
-    echo "[*] Building crdroid_j3y17lte-${BUILD_VARIANT} with -j${BUILD_JOBS} (CLANG_DEFAULT_DEBUG_LEVEL=${CLANG_DEFAULT_DEBUG_LEVEL:-default})..."
+    export USE_THINLTO_CACHE=false
+    breakfast j3y17lte "${BUILD_VARIANT}"
+    echo "[*] Building lineage_j3y17lte-${BUILD_VARIANT} with -j${BUILD_JOBS} (CLANG_DEFAULT_DEBUG_LEVEL=${CLANG_DEFAULT_DEBUG_LEVEL:-default})..."
     mka bacon -j"${BUILD_JOBS}"
     set -u
 
