@@ -9,7 +9,7 @@ WORKDIR="${WORKDIR:-${HOME}/crdroid-17.0}"
 ARTIFACTS_DIR="${ARTIFACTS_DIR:-${HOME}/artifacts}"
 BUILD_VARIANT="${BUILD_VARIANT:-userdebug}"
 BUILD_JOBS="${BUILD_JOBS:-4}"
-SYNC_JOBS="${SYNC_JOBS:-12}"
+SYNC_JOBS="${SYNC_JOBS:-6}"
 CLEAN_DEBUG_SYMBOLS="${CLEAN_DEBUG_SYMBOLS:-true}"
 
 show_disk() {
@@ -47,7 +47,18 @@ prep() {
         "${HOME}/.rbenv" \
         "${HOME}/.sdkman" \
         "${HOME}/.cache/"* \
+        /opt/circleci/.pyenv \
+        /opt/circleci/.nvm \
+        /opt/circleci/.rbenv \
+        /usr/local/go \
+        /usr/local/lib/node_modules \
         /root/.cache/* || true
+
+    if command -v snap >/dev/null 2>&1; then
+        for s in $(snap list 2>/dev/null | awk 'NR>1 && $1 != "snapd" {print $1}'); do
+            sudo snap remove --purge "$s" 2>/dev/null || true
+        done
+    fi
 
     sudo apt-get purge -y google-cloud-cli azure-cli google-chrome-stable firefox 2>/dev/null || true
     sudo apt-get autoremove -y --purge 2>/dev/null || true
@@ -106,6 +117,97 @@ prep() {
     show_disk "after-prep"
 }
 
+sync_batch() {
+    local desc="$1"
+    shift
+    [ "$#" -gt 0 ] || return 0
+    echo "[*] Syncing ${desc} ($# projects, jobs=${SYNC_JOBS})..."
+    if ! repo sync -c -j"${SYNC_JOBS}" --no-clone-bundle --no-tags --force-sync "$@"; then
+        echo "[!] ${desc} hit transient error, retrying with -j4..."
+        repo sync -c -j4 --no-clone-bundle --no-tags --force-sync "$@"
+    fi
+}
+
+prune_prebuilts_git_and_bloat() {
+    echo "[*] Pruning prebuilts .git/.repo packs + non-Linux binaries before syncing sources..."
+    python3 - "${WORKDIR}" << 'PY'
+import os, shutil, sys
+from pathlib import Path
+
+workdir = Path(sys.argv[1]).resolve()
+prebuilts = workdir / "prebuilts"
+obj_root_dir = workdir / ".repo" / "project-objects"
+proj_root_dir = workdir / ".repo" / "projects"
+
+# Collect object dirs referenced by non-prebuilts projects (if any already exist)
+keep_objs = set()
+if proj_root_dir.is_dir():
+    for git_dir in proj_root_dir.rglob("*.git"):
+        if not git_dir.is_dir():
+            continue
+        rel = git_dir.relative_to(proj_root_dir)
+        if rel.parts and rel.parts[0] == "prebuilts":
+            continue
+        objs = git_dir / "objects"
+        if objs.exists():
+            keep_objs.add(objs.resolve())
+        alt = objs / "info" / "alternates"
+        if alt.is_file():
+            for line in alt.read_text(errors="ignore").splitlines():
+                raw = line.strip()
+                if raw and not raw.startswith("#"):
+                    p = Path(raw) if Path(raw).is_absolute() else (alt.parent.parent / raw)
+                    if p.exists():
+                        keep_objs.add(p.resolve())
+
+removed_dirs = 0
+if prebuilts.is_dir():
+    for git_entry in prebuilts.rglob(".git"):
+        try:
+            gitdir = git_entry.resolve()
+            targets = []
+            objs = gitdir / "objects"
+            if objs.is_symlink() and objs.exists():
+                targets.append(objs.resolve())
+            alt_file = objs / "info" / "alternates"
+            if alt_file.is_file():
+                for line in alt_file.read_text(errors="ignore").splitlines():
+                    raw = line.strip()
+                    if raw and not raw.startswith("#"):
+                        p = Path(raw) if Path(raw).is_absolute() else (alt_file.parent.parent / raw)
+                        if p.exists():
+                            targets.append(p.resolve())
+
+            for obj_dir in targets:
+                # obj_dir is .../.repo/project-objects/<name>.git/objects
+                repo_obj_git = obj_dir.parent
+                if (
+                    obj_dir not in keep_objs
+                    and obj_root_dir in repo_obj_git.parents
+                    and "prebuilts" in str(repo_obj_git)
+                    and repo_obj_git.exists()
+                ):
+                    shutil.rmtree(repo_obj_git, ignore_errors=True)
+                    removed_dirs += 1
+
+            if proj_root_dir in gitdir.parents and gitdir.exists():
+                shutil.rmtree(gitdir, ignore_errors=True)
+            if git_entry.is_symlink() or git_entry.is_file():
+                git_entry.unlink(missing_ok=True)
+            elif git_entry.is_dir():
+                shutil.rmtree(git_entry, ignore_errors=True)
+        except Exception:
+            pass
+print(f"[*] Removed {removed_dirs} prebuilt .repo/project-objects pack stores.")
+PY
+
+    while IFS= read -r -d '' dir; do
+        find "${dir}" -type f -size +256k \
+            ! -name "Android.*" ! -name "*.bp" ! -name "*.mk" ! -name "*.json" \
+            -exec truncate -s 0 {} + 2>/dev/null || true
+    done < <(find "${WORKDIR}/prebuilts" -maxdepth 4 -type d \( -iname "*darwin*" -o -iname "*windows*" \) -print0 2>/dev/null || true)
+}
+
 sync_tree() {
     export PATH="${HOME}/bin:${PATH}"
     mkdir -p "${WORKDIR}" "${ARTIFACTS_DIR}"
@@ -122,13 +224,16 @@ sync_tree() {
     cp -f "${META_DIR}/local_manifests/j3y17lte_crdroid17.xml" \
         "${WORKDIR}/.repo/local_manifests/j3y17lte_crdroid17.xml"
 
-    echo "[*] Syncing crDroid 17.0 + j3y17lte sources (jobs=${SYNC_JOBS})..."
-    if ! repo sync -c -j"${SYNC_JOBS}" --no-clone-bundle --no-tags --force-sync; then
-        echo "[!] First repo sync hit a transient error, retrying with -j4..."
-        repo sync -c -j4 --no-clone-bundle --no-tags --force-sync
-    fi
+    mapfile -t PREBUILT_PROJECTS < <(repo list -a -p | grep '^prebuilts/' || true)
+    mapfile -t SOURCE_PROJECTS < <(repo list -a -p | grep -v '^prebuilts/' || true)
 
-    show_disk "after-sync-before-prune"
+    sync_batch "prebuilts" "${PREBUILT_PROJECTS[@]}"
+    show_disk "after-prebuilts-before-prune"
+    prune_prebuilts_git_and_bloat
+    show_disk "after-prebuilts-prune"
+
+    sync_batch "source-tree" "${SOURCE_PROJECTS[@]}"
+    show_disk "after-full-sync-before-prune"
 
     echo "[*] Applying Android 17 / Linux 3.18 compatibility patches (with Blueprint 16GB RAM limit)..."
     "${META_DIR}/patches/apply_patches.sh" "${WORKDIR}" --with-lowram-host
