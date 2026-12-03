@@ -1,0 +1,272 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# CircleCI Open Source (xlarge: 8 vCPU, 32 GB RAM, 150 GB SSD, 5h limit)
+# Orchestrates clean crDroid 17 (Android 17) build for SM-J330F (j3y17lte).
+
+META_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+WORKDIR="${WORKDIR:-${HOME}/crdroid-17.0}"
+ARTIFACTS_DIR="${ARTIFACTS_DIR:-${HOME}/artifacts}"
+BUILD_VARIANT="${BUILD_VARIANT:-userdebug}"
+BUILD_JOBS="${BUILD_JOBS:-8}"
+SYNC_JOBS="${SYNC_JOBS:-8}"
+CLEAN_DEBUG_SYMBOLS="${CLEAN_DEBUG_SYMBOLS:-true}"
+
+show_disk() {
+    echo "=== Disk usage ($1) ==="
+    df -h / "${WORKDIR}" 2>/dev/null || df -h /
+}
+
+prep() {
+    echo "=== Host specs ==="
+    nproc
+    free -h
+    show_disk "initial"
+
+    echo "[*] Stopping heavy unused CI services..."
+    sudo systemctl stop docker docker.socket containerd snapd snapd.socket 2>/dev/null || true
+
+    echo "[*] Reclaiming preinstalled VM bloat from 150 GB root SSD..."
+    sudo docker system prune -af --volumes 2>/dev/null || true
+    sudo rm -rf \
+        /var/lib/docker/* \
+        /var/lib/containerd/* \
+        /var/lib/snapd/cache/* \
+        /usr/share/dotnet \
+        /usr/local/lib/android \
+        /opt/android* \
+        /opt/ghc \
+        /opt/hostedtoolcache \
+        /usr/lib/google-cloud-sdk \
+        /usr/local/aws-cli \
+        /usr/local/aws-sam-cli \
+        /usr/local/julia* \
+        /opt/google/chrome \
+        "${HOME}/.pyenv" \
+        "${HOME}/.nvm" \
+        "${HOME}/.rbenv" \
+        "${HOME}/.sdkman" \
+        "${HOME}/.cache/"* \
+        /root/.cache/* || true
+
+    sudo apt-get purge -y google-cloud-cli azure-cli google-chrome-stable firefox 2>/dev/null || true
+    sudo apt-get autoremove -y --purge 2>/dev/null || true
+    sudo journalctl --vacuum-time=1m 2>/dev/null || true
+
+    echo "[*] Enabling zram in-RAM swap if supported (0 SSD bytes used)..."
+    if sudo modprobe zram num_devices=1 2>/dev/null; then
+        ZDEV="$(sudo zramctl --find --size 6G --algorithm lz4 2>/dev/null || sudo zramctl --find --size 6G 2>/dev/null || true)"
+        if [ -n "${ZDEV}" ]; then
+            sudo mkswap "${ZDEV}" >/dev/null 2>&1 && sudo swapon -p 100 "${ZDEV}" 2>/dev/null || true
+        fi
+    fi
+    free -h
+
+    echo "[*] Installing AOSP / LineageOS / extract-utils build dependencies..."
+    sudo apt-get update
+    sudo apt-get install -y --no-install-recommends \
+        bc bison build-essential ccache curl flex g++-multilib gcc-multilib \
+        git git-lfs gnupg gperf imagemagick lib32ncurses5-dev lib32readline-dev \
+        lib32z1-dev libelf-dev liblz4-tool libncurses5 libncurses5-dev \
+        libsdl1.2-dev libssl-dev libxml2 libxml2-utils lzop patchelf \
+        pngcrush python-is-python3 python3 rsync schedtool squashfs-tools \
+        unzip xsltproc zip zlib1g-dev
+    sudo apt-get clean
+    sudo rm -rf /var/lib/apt/lists/*
+
+    echo "[*] Installing repo tool..."
+    mkdir -p "${HOME}/bin"
+    curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o "${HOME}/bin/repo"
+    chmod a+x "${HOME}/bin/repo"
+    git lfs install || true
+
+    show_disk "after-prep"
+}
+
+sync_tree() {
+    export PATH="${HOME}/bin:${PATH}"
+    mkdir -p "${WORKDIR}" "${ARTIFACTS_DIR}"
+    cd "${WORKDIR}"
+
+    git config --global user.name "CircleCI Builder"
+    git config --global user.email "circleci-builder@users.noreply.github.com"
+    git config --global color.ui false
+
+    echo "[*] Initializing crDroid 17.0 shallow manifest..."
+    repo init -u https://github.com/crdroidandroid/android.git -b 17.0 --depth=1 --git-lfs --no-clone-bundle
+
+    mkdir -p "${WORKDIR}/.repo/local_manifests"
+    cp -f "${META_DIR}/local_manifests/j3y17lte_crdroid17.xml" \
+        "${WORKDIR}/.repo/local_manifests/j3y17lte_crdroid17.xml"
+
+    echo "[*] Syncing crDroid 17.0 + j3y17lte sources (jobs=${SYNC_JOBS})..."
+    if ! repo sync -c -j"${SYNC_JOBS}" --no-clone-bundle --no-tags --force-sync; then
+        echo "[!] First repo sync hit a transient error, retrying with -j4..."
+        repo sync -c -j4 --no-clone-bundle --no-tags --force-sync
+    fi
+
+    show_disk "after-sync-before-prune"
+
+    echo "[*] Applying Android 17 / Linux 3.18 compatibility patches..."
+    "${META_DIR}/patches/apply_patches.sh" "${WORKDIR}"
+
+    if [ -f "${WORKDIR}/device/samsung/j3y17lte/crdroid_j3y17lte.mk" ] && \
+       ! grep -q "PRODUCT_MINIMIZE_JAVA_DEBUG_INFO" "${WORKDIR}/device/samsung/j3y17lte/crdroid_j3y17lte.mk"; then
+        echo "" >> "${WORKDIR}/device/samsung/j3y17lte/crdroid_j3y17lte.mk"
+        echo "PRODUCT_MINIMIZE_JAVA_DEBUG_INFO := true" >> "${WORKDIR}/device/samsung/j3y17lte/crdroid_j3y17lte.mk"
+    fi
+
+    if [ ! -d "${WORKDIR}/prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9" ]; then
+        echo "[*] Cloning GCC 4.9 AArch64 kernel compiler..."
+        mkdir -p "${WORKDIR}/prebuilts/gcc/linux-x86/aarch64"
+        git clone --depth=1 -b lineage-19.1 \
+            https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_aarch64_aarch64-linux-android-4.9.git \
+            "${WORKDIR}/prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9"
+    fi
+
+    echo "[*] Extracting SM-J330F Pie + 64-bit Mesa/Panfrost vendor tree..."
+    (
+        cd "${WORKDIR}/device/samsung/j3y17lte"
+        PYTHONPATH="${WORKDIR}/tools/extract-utils${PYTHONPATH:+:${PYTHONPATH}}" ./extract-j3y17lte-all.sh
+    )
+
+    echo "[*] Pruning .repo, .git metadata, extract temp, and non-Linux prebuilt payloads..."
+    rm -rf "${WORKDIR}/vendor/samsung/tmp"
+    rm -rf "${WORKDIR}/.repo"
+    find "${WORKDIR}" -maxdepth 6 -name ".git" -exec rm -rf {} + 2>/dev/null || true
+
+    # Keep directory/file names & build metadata intact (0-byte stubs) so Soong glob/srcs checks never fail.
+    while IFS= read -r -d '' dir; do
+        find "${dir}" -type f -size +256k \
+            ! -name "Android.*" ! -name "*.bp" ! -name "*.mk" ! -name "*.json" \
+            -exec truncate -s 0 {} + 2>/dev/null || true
+    done < <(find "${WORKDIR}/prebuilts" -maxdepth 4 -type d \( -iname "*darwin*" -o -iname "*windows*" \) -print0 2>/dev/null || true)
+
+    show_disk "after-prune"
+}
+
+upload_github_release() {
+    local files=("$@")
+    local tag="crdroid17-ci-${CIRCLE_BUILD_NUM:-manual}"
+    local repo="${CIRCLE_PROJECT_USERNAME}/${CIRCLE_PROJECT_REPONAME}"
+
+    if [ -z "${GH_RELEASE_TOKEN:-}" ] || [ "${#files[@]}" -eq 0 ]; then
+        return 0
+    fi
+
+    echo "[*] Creating/updating GitHub Release ${tag} in ${repo}..."
+    local resp release_id upload_url
+    resp="$(curl -sSL -H "Authorization: Bearer ${GH_RELEASE_TOKEN}" \
+        -H "Accept: application/vnd.github+json" \
+        "https://api.github.com/repos/${repo}/releases/tags/${tag}" || true)"
+    release_id="$(python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("id",""))' <<<"${resp}" 2>/dev/null || true)"
+
+    if [ -z "${release_id}" ]; then
+        resp="$(curl -fsSL -X POST \
+            -H "Authorization: Bearer ${GH_RELEASE_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            -d "{\"tag_name\":\"${tag}\",\"name\":\"crDroid 17 SM-J330F CI #${CIRCLE_BUILD_NUM:-manual}\",\"body\":\"Automated CircleCI build from ${CIRCLE_SHA1:-HEAD}.\",\"prerelease\":true}" \
+            "https://api.github.com/repos/${repo}/releases")"
+    fi
+
+    upload_url="$(python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("upload_url","").split("{")[0])' <<<"${resp}" 2>/dev/null || true)"
+    if [ -z "${upload_url}" ]; then
+        echo "[!] Could not resolve GitHub Release upload_url; keeping CircleCI artifacts only."
+        return 0
+    fi
+
+    for f in "${files[@]}"; do
+        [ -f "${f}" ] || continue
+        local base
+        base="$(basename "${f}")"
+        echo "[*] Uploading ${base} to GitHub Release..."
+        curl -fsSL -X POST \
+            -H "Authorization: Bearer ${GH_RELEASE_TOKEN}" \
+            -H "Content-Type: application/octet-stream" \
+            --data-binary "@${f}" \
+            "${upload_url}?name=${base}" >/dev/null || echo "[!] Upload failed for ${base}"
+    done
+}
+
+build_rom() {
+    export PATH="${HOME}/bin:${PATH}"
+    mkdir -p "${ARTIFACTS_DIR}"
+    cd "${WORKDIR}"
+
+    export USE_CCACHE=0
+    export WITHOUT_CHECK_API=true
+    if [ "${CLEAN_DEBUG_SYMBOLS}" = "true" ]; then
+        export CLANG_DEFAULT_DEBUG_LEVEL=debug_level_0
+    fi
+
+    # Heartbeat avoids CircleCI 10m silence kills and records disk headroom over time.
+    (
+        while true; do
+            sleep 600
+            echo "[heartbeat $(date -u +%H:%M:%SZ)] $(df -h "${WORKDIR}" | awk 'NR==2{printf "used=%s avail=%s (%s)", $3, $4, $5}')"
+        done
+    ) &
+    HB_PID=$!
+    trap 'kill "${HB_PID}" 2>/dev/null || true' EXIT
+
+    show_disk "before-build"
+
+    set +u
+    source build/envsetup.sh
+    lunch "crdroid_j3y17lte-${BUILD_VARIANT}"
+    echo "[*] Building crdroid_j3y17lte-${BUILD_VARIANT} with -j${BUILD_JOBS} (CLANG_DEFAULT_DEBUG_LEVEL=${CLANG_DEFAULT_DEBUG_LEVEL:-default})..."
+    mka bacon -j"${BUILD_JOBS}"
+    set -u
+
+    show_disk "after-build"
+
+    local out_dir="${WORKDIR}/out/target/product/j3y17lte"
+    local staged=()
+    shopt -s nullglob
+    for z in "${out_dir}"/crDroidAndroid-*.zip; do
+        cp -v "${z}" "${ARTIFACTS_DIR}/"
+        sha256sum "${ARTIFACTS_DIR}/$(basename "${z}")" > "${ARTIFACTS_DIR}/$(basename "${z}").sha256sum"
+        staged+=("${ARTIFACTS_DIR}/$(basename "${z}")" "${ARTIFACTS_DIR}/$(basename "${z}").sha256sum")
+    done
+    shopt -u nullglob
+
+    for img in boot.img recovery.img; do
+        if [ -f "${out_dir}/${img}" ]; then
+            cp -v "${out_dir}/${img}" "${ARTIFACTS_DIR}/"
+            staged+=("${ARTIFACTS_DIR}/${img}")
+        fi
+    done
+
+    if [ "${#staged[@]}" -eq 0 ]; then
+        echo "[-] Build finished without producing crDroidAndroid-*.zip in ${out_dir}" >&2
+        exit 1
+    fi
+
+    upload_github_release "${staged[@]}"
+    echo "[+] Build & artifact staging completed cleanly!"
+}
+
+collect_logs() {
+    mkdir -p "${ARTIFACTS_DIR}"
+    {
+        echo "Timestamp: $(date -u -Is)"
+        df -h "${WORKDIR}" / 2>/dev/null || df -h /
+        free -h
+        ls -lh "${ARTIFACTS_DIR}" 2>/dev/null || true
+    } > "${ARTIFACTS_DIR}/build-diagnostics.txt"
+
+    if [ -f "${WORKDIR}/out/error.log" ]; then
+        tail -n 300 "${WORKDIR}/out/error.log" > "${ARTIFACTS_DIR}/error-tail.log" || true
+    fi
+}
+
+case "${1:-}" in
+    prep) prep ;;
+    sync) sync_tree ;;
+    build) build_rom ;;
+    collect) collect_logs ;;
+    *)
+        echo "Usage: $0 {prep|sync|build|collect}" >&2
+        exit 2
+        ;;
+esac

@@ -15,6 +15,15 @@ chmod +x patches/apply_patches.sh sync_and_build.sh
 
 Ensure `WORKDIR` (defaults to `/mnt/storage/crdroid-17.0`) has sufficient free disk space (`>= 120 GB` recommended for full crDroid 17 `out/` alongside shallow checkout; if building with strict disk budget, set `USE_CCACHE=0` and tune `BUILD_JOBS=4`).
 
+## Free Cloud CI (`$0`, No Credit Card — CircleCI Open Source `xlarge`)
+
+Included: [.circleci/config.yml](.circleci/config.yml) + [.circleci/build_crdroid17.sh](.circleci/build_crdroid17.sh) configured for `ubuntu-2204:current` (`xlarge`: 8 vCPU, 32 GB RAM, 150 GB SSD, 5h limit).
+- Reclaims preinstalled VM caches/Docker bloat before sync.
+- Shallow syncs `crdroidandroid/android` `17.0`, applies Linux `3.18` patches, extracts SM-J330F + 64-bit Panfrost blobs, then deletes `.repo`, `.git`, and non-Linux prebuilt payloads.
+- Compiles with `USE_CCACHE=0`, `WITHOUT_CHECK_API=true`, and `CLANG_DEFAULT_DEBUG_LEVEL=debug_level_0` to fit inside `150 GB` and `< 5h`.
+- Uploads `crDroidAndroid-*.zip`, `.sha256sum`, `boot.img`, and `recovery.img` to CircleCI Artifacts (and optionally GitHub Releases if `GH_RELEASE_TOKEN` is set in CircleCI Project Settings -> Environment Variables).
+- Include `[skip ci]` in commit messages for documentation-only edits to avoid triggering a full ROM build.
+
 ## Credits & Upstream Sources
 - `ReQoRB` (`lineage-24.0` Exynos 7870 / `3.18.140` Android 17 framework/eBPF/Gralloc2 patches & common SELinux)
 - `manoedinata` (`mesa-kbase-j4lte`, `proprietary_vendor_samsung_j4lte` `stock-arm64` MIT 64-bit Panfrost + `gralloc64` on `kbase r29p0`)

@@ -1,0 +1,55 @@
+version: 2.1
+
+parameters:
+  build_variant:
+    type: enum
+    enum: ["userdebug", "user"]
+    default: "userdebug"
+  build_jobs:
+    type: integer
+    default: 8
+  clean_debug_symbols:
+    type: boolean
+    default: true
+
+jobs:
+  build-crdroid17:
+    machine:
+      image: ubuntu-2204:current
+    resource_class: xlarge
+    working_directory: ~/meta
+    environment:
+      BUILD_VARIANT: "<< pipeline.parameters.build_variant >>"
+      BUILD_JOBS: "<< pipeline.parameters.build_jobs >>"
+      CLEAN_DEBUG_SYMBOLS: "<< pipeline.parameters.clean_debug_symbols >>"
+    steps:
+      - checkout
+      - run:
+          name: Prepare VM, reclaim 150 GB disk bloat, and install dependencies
+          no_output_timeout: 20m
+          command: |
+            chmod +x .circleci/build_crdroid17.sh patches/apply_patches.sh sync_and_build.sh
+            .circleci/build_crdroid17.sh prep
+      - run:
+          name: Shallow sync crDroid 17.0, apply 3.18 patches, extract blobs, prune .repo
+          no_output_timeout: 60m
+          command: .circleci/build_crdroid17.sh sync
+      - run:
+          name: Build crDroid 17 (crdroid_j3y17lte) and stage ZIP
+          no_output_timeout: 90m
+          command: .circleci/build_crdroid17.sh build
+      - run:
+          name: Collect diagnostics and build logs
+          when: always
+          command: .circleci/build_crdroid17.sh collect
+      - store_artifacts:
+          path: ~/artifacts
+          destination: j3y17lte-crdroid17
+
+workflows:
+  build-rom:
+    jobs:
+      - build-crdroid17:
+          filters:
+            branches:
+              only: main

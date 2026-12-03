@@ -45,11 +45,14 @@ if [ ! -d "${WORKDIR}/prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9"
 fi
 
 echo "[*] Preparing SM-J330F + 64-bit Mesa-Panfrost vendor tree..."
-"${WORKDIR}/device/samsung/j3y17lte/extract-j3y17lte-all.sh"
+(
+    cd "${WORKDIR}/device/samsung/j3y17lte"
+    PYTHONPATH="${WORKDIR}/tools/extract-utils${PYTHONPATH:+:${PYTHONPATH}}" ./extract-j3y17lte-all.sh
+)
 
 echo "[*] Starting crDroid 17 build for j3y17lte..."
 set +u
 source build/envsetup.sh
 lunch crdroid_j3y17lte-userdebug
-set -u
 mka bacon -j"${BUILD_JOBS}"
+set -u
