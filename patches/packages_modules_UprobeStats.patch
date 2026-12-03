@@ -1,0 +1,52 @@
+diff --git a/bpfloader/UprobeStatsBpfLoad.cpp b/bpfloader/UprobeStatsBpfLoad.cpp
+index a46d2d6..9071403 100644
+--- a/bpfloader/UprobeStatsBpfLoad.cpp
++++ b/bpfloader/UprobeStatsBpfLoad.cpp
+@@ -50,6 +50,9 @@
+ #include <android-base/strings.h>
+ #include <android-base/unique_fd.h>
+ 
++#include <sys/syscall.h>
++#include <cstdio>
++#include <android-base/properties.h>
+ #define BPF_FS_PATH "/sys/fs/bpf/"
+ 
+ // Size of the BPF log buffer for verifier logging - use 0 to disable logging
+@@ -1069,8 +1072,37 @@ void load() {
+ 
+ const char *const platformBpfLoader = "/system/bin/bpfloader";
+ 
++
++[[maybe_unused]] static bool isLegacyPre49Kernel() {
++    struct utsname uts {};
++    if (uname(&uts) == 0) {
++        int major = 0, minor = 0;
++        if (sscanf(uts.release, "%d.%d", &major, &minor) == 2) {
++            if (major < 4 || (major == 4 && minor < 9)) {
++                return true;
++            }
++        }
++    }
++#ifdef __NR_bpf
++    errno = 0;
++    long ret = syscall(__NR_bpf, 0, nullptr, 0);
++    if (ret < 0 && errno == ENOSYS) {
++        return true;
++    }
++#endif
++    return false;
++}
++
+ int main(int, char **, char *const envp[]) {
+   initLogging();
++    if (isLegacyPre49Kernel()) {
++        LOG(WARNING) << "Legacy kernel (< 4.9 or !CONFIG_BPF_SYSCALL): bypassing UprobeStatsBpfLoad.";
++        if (!android::base::SetProperty("bpf.progs_loaded", "1")) {
++            LOG(ERROR) << "Failed to set bpf.progs_loaded property to 1.";
++            return 1;
++        }
++        return 0;
++    }
+   load();
+ 
+   const char *args[] = {

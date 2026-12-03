@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<manifest>
+    <remote name="j330f-gh" fetch="https://github.com/" />
+
+    <!-- SM-J330F (j3y17lte) & Exynos 7570 Device Trees (arm64 + arm 2nd-arch, crDroid 17 / Lineage 24.0) -->
+    <project path="device/samsung/j3y17lte" name="Rightcod/android_device_samsung_j3y17lte" remote="j330f-gh" revision="17.0" />
+    <project path="device/samsung/universal7570-common" name="Rightcod/android_device_samsung_universal7570-common" remote="j330f-gh" revision="17.0" />
+
+    <!-- Kernel 3.18.140 (BakaSU + SUSFS v2.4.0 + Android 17 backports + fixed OC) -->
+    <project path="kernel/samsung/exynos7570" name="Rightcod/android_kernel_samsung_j3y17lte" remote="j330f-gh" revision="main" />
+
+    <!-- Samsung Hardware & SCSC mx140 Wi-Fi / BT HALs (LineageOS 24.0) -->
+    <project path="hardware/samsung" name="LineageOS/android_hardware_samsung" remote="j330f-gh" revision="lineage-24.0" />
+    <project path="hardware/samsung_slsi-linaro/config" name="LineageOS/android_hardware_samsung_slsi-linaro_config" remote="j330f-gh" revision="lineage-24.0" />
+    <project path="hardware/samsung_slsi-linaro/exynos" name="LineageOS/android_hardware_samsung_slsi-linaro_exynos" remote="j330f-gh" revision="lineage-24.0" />
+    <project path="hardware/samsung_slsi-linaro/exynos5" name="LineageOS/android_hardware_samsung_slsi-linaro_exynos5" remote="j330f-gh" revision="lineage-24.0" />
+    <project path="hardware/samsung_slsi-linaro/graphics" name="LineageOS/android_hardware_samsung_slsi-linaro_graphics" remote="j330f-gh" revision="lineage-24.0" />
+    <project path="hardware/samsung_slsi-linaro/interfaces" name="LineageOS/android_hardware_samsung_slsi-linaro_interfaces" remote="j330f-gh" revision="lineage-24.0" />
+    <project path="hardware/samsung_slsi-linaro/openmax" name="LineageOS/android_hardware_samsung_slsi-linaro_openmax" remote="j330f-gh" revision="lineage-24.0" />
+    <project path="hardware/samsung_slsi/libbt" name="LineageOS/android_hardware_samsung_slsi_libbt" remote="j330f-gh" revision="lineage-24.0" />
+    <project path="hardware/samsung_slsi/scsc_wifibt/wifi_hal" name="LineageOS/android_hardware_samsung_slsi_scsc_wifibt_wifi_hal" remote="j330f-gh" revision="lineage-24.0" />
+    <project path="hardware/samsung_slsi/scsc_wifibt/wpa_supplicant_lib" name="LineageOS/android_hardware_samsung_slsi_scsc_wifibt_wpa_supplicant_lib" remote="j330f-gh" revision="lineage-24.0" />
+</manifest>

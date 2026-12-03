@@ -1,0 +1,22 @@
+diff --git a/libs/ui/GraphicBufferMapper.cpp b/libs/ui/GraphicBufferMapper.cpp
+index 37a94bb..bff4ba8 100644
+--- a/libs/ui/GraphicBufferMapper.cpp
++++ b/libs/ui/GraphicBufferMapper.cpp
+@@ -62,7 +62,7 @@ static bool requireMapper4() {
+ }
+ 
+ void GraphicBufferMapper::preloadHal() {
+-    if (!requireMapper4()) {
++    (void)requireMapper4(); if (true) {
+         Gralloc2Mapper::preload();
+         Gralloc3Mapper::preload();
+     }
+@@ -81,7 +81,7 @@ GraphicBufferMapper::GraphicBufferMapper() {
+         mMapperVersion = Version::GRALLOC_4;
+         return;
+     }
+-    if (!requireMapper4()) {
++    (void)requireMapper4(); if (true) {
+         mMapper = std::make_unique<const Gralloc3Mapper>();
+         if (mMapper->isLoaded()) {
+             mMapperVersion = Version::GRALLOC_3;

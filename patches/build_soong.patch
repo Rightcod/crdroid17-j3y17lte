@@ -1,0 +1,31 @@
+diff --git a/cc/sanitize.go b/cc/sanitize.go
+index 57cadd0..0475679 100644
+--- a/cc/sanitize.go
++++ b/cc/sanitize.go
+@@ -439,7 +439,7 @@ func (p *sanitizeMutatedProperties) copyUserPropertiesToMutated(userProps *Sanit
+ 	p.Memtag_stack = userProps.Memtag_stack
+ 	p.Memtag_globals = userProps.Memtag_globals
+ 	p.Safestack = userProps.Safestack
+-	p.Scs = userProps.Scs
++	p.Scs = nil
+ 	p.Scudo = userProps.Scudo
+ 	p.Thread = userProps.Thread
+ 	p.Undefined = userProps.Undefined
+@@ -1132,7 +1132,7 @@ func (sanitize *sanitize) SetSanitizer(t SanitizerType, b bool) {
+ 	case cfi:
+ 		sanitize.Properties.SanitizeMutated.Cfi = bPtr
+ 	case scs:
+-		sanitize.Properties.SanitizeMutated.Scs = bPtr
++		sanitize.Properties.SanitizeMutated.Scs = nil
+ 	case Memtag_heap:
+ 		sanitize.Properties.SanitizeMutated.Memtag_heap = bPtr
+ 	case Memtag_stack:
+@@ -1590,7 +1590,7 @@ func sanitizerRuntimeMutator(mctx android.BottomUpMutatorContext) {
+ 			sanitizers = append(sanitizers, "scudo")
+ 		}
+ 
+-		if Bool(sanProps.Scs) {
++		if false && Bool(sanProps.Scs) {
+ 			sanitizers = append(sanitizers, "shadow-call-stack")
+ 		}
+ 

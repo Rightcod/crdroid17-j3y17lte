@@ -1,0 +1,26 @@
+diff --git a/src/com/android/settings/connecteddevice/usb/UsbBackend.java b/src/com/android/settings/connecteddevice/usb/UsbBackend.java
+index 88067cc..d52eefe 100644
+--- a/src/com/android/settings/connecteddevice/usb/UsbBackend.java
++++ b/src/com/android/settings/connecteddevice/usb/UsbBackend.java
+@@ -119,7 +119,7 @@ public class UsbBackend {
+ 
+     public int getDataRole() {
+         updatePorts();
+-        return mPortStatus == null ? DATA_ROLE_NONE : mPortStatus.getCurrentDataRole();
++        return mPortStatus == null ? (mUsbManager.getPorts().isEmpty() ? DATA_ROLE_DEVICE : DATA_ROLE_NONE) : mPortStatus.getCurrentDataRole();
+     }
+ 
+     public void setPowerRole(int role) {
+diff --git a/src/com/android/settings/connecteddevice/usb/UsbDetailsFunctionsController.java b/src/com/android/settings/connecteddevice/usb/UsbDetailsFunctionsController.java
+index 402beda..247b0f9 100644
+--- a/src/com/android/settings/connecteddevice/usb/UsbDetailsFunctionsController.java
++++ b/src/com/android/settings/connecteddevice/usb/UsbDetailsFunctionsController.java
+@@ -86,7 +86,7 @@ public class UsbDetailsFunctionsController extends UsbDetailsController
+             // `refresh()` might be delayed if broadcast is delayed for some reason, so we double
+             // check the current data role here.
+             // The logic in UsbBackend.getDataRole() already makes sure the port is connected.
+-            boolean shouldEnable = mUsbBackend.getDataRole() == DATA_ROLE_DEVICE;
++            boolean shouldEnable = (mUsbBackend.getDataRole() == DATA_ROLE_DEVICE || mUsbBackend.getDataRole() == android.hardware.usb.UsbPortStatus.DATA_ROLE_NONE);
+             requireNonNull(mProfilesContainer).setEnabled(shouldEnable);
+         }
+     };

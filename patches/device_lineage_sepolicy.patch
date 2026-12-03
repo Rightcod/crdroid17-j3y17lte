@@ -1,0 +1,11 @@
+diff --git a/common/private/updater_app.te b/common/private/updater_app.te
+index 657588f..320f551 100644
+--- a/common/private/updater_app.te
++++ b/common/private/updater_app.te
+@@ -27,3 +27,6 @@ get_prop(updater_app, default_prop)
+ get_prop(updater_app, build_prop)
+ 
+ set_prop(updater_app, recovery_update_prop)
++
++allow updater_app ion_device:chr_file { r_file_perms ioctl };
++allowxperm updater_app ion_device:chr_file ioctl { 0x4900-0x49ff };

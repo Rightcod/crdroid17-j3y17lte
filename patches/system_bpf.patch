@@ -1,0 +1,36 @@
+diff --git a/loader/bpfloader.rs b/loader/bpfloader.rs
+index f23d882..2095d18 100644
+--- a/loader/bpfloader.rs
++++ b/loader/bpfloader.rs
+@@ -741,7 +741,31 @@ fn load_libbpf_progs() {
+     }
+ }
+ 
++
++fn is_legacy_pre49_kernel() -> bool {
++    if let Ok(ver) = std::fs::read_to_string("/proc/version") {
++        if let Some(rest) = ver.strip_prefix("Linux version ") {
++            let mut parts = rest.split('.');
++            if let (Some(maj_s), Some(min_s)) = (parts.next(), parts.next()) {
++                let maj: u32 = maj_s.parse().unwrap_or(0);
++                let min_digits: String = min_s.chars().take_while(|c| c.is_ascii_digit()).collect();
++                let min: u32 = min_digits.parse().unwrap_or(0);
++                if maj > 0 && (maj < 4 || (maj == 4 && min < 9)) {
++                    return true;
++                }
++            }
++        }
++    }
++    false
++}
++
+ fn main() {
++    if is_legacy_pre49_kernel() {
++        rustutils::android::system_properties::write("bpf.progs_loaded", "1")
++            .expect("Failed to set bpf.progs_loaded");
++        return;
++    }
++
+     let kmsg_fd = env::var("ANDROID_FILE__dev_kmsg").unwrap().parse::<i32>().unwrap();
+     // SAFETY: The init script opens this file for us
+     let kmsg_file = unsafe { File::from_raw_fd(kmsg_fd) };

@@ -1,0 +1,40 @@
+#!/sbin/sh
+OUTFD="$2"
+ui_print() { echo "ui_print $1" >&"$OUTFD"; echo "ui_print" >&"$OUTFD"; }
+WORK=/tmp/gmsfix_work
+MNT_CREATED=0
+MNT=""
+cleanup() { rm -rf "$WORK"; if [ "$MNT_CREATED" = "1" ] && [ -n "$MNT" ]; then umount "$MNT" 2>/dev/null || true; rmdir "$MNT" 2>/dev/null || true; fi; }
+abort() { ui_print "HATA: $1"; cleanup; exit 1; }
+ui_print "a6lte MindTheGapps 17 EROFS-APEX Fix"
+command -v unzip >/dev/null 2>&1 || abort "unzip bulunamadi"
+command -v fsck.erofs >/dev/null 2>&1 || abort "fsck.erofs bulunamadi"
+while read -r dev mp rest; do case "$dev" in *mmcblk0p18*|*SYSTEM*) MNT="$mp"; break;; esac; done < /proc/mounts
+if [ -n "$MNT" ]; then mount -o remount,rw "$MNT" || abort "$MNT rw yapilamadi"; else SYS_BLK=""; for b in /dev/block/by-name/SYSTEM /dev/block/bootdevice/by-name/SYSTEM /dev/block/platform/13540000.dwmmc0/by-name/SYSTEM /dev/block/mmcblk0p18; do [ -e "$b" ] && SYS_BLK="$b" && break; done; [ -n "$SYS_BLK" ] || abort "SYSTEM bolumu yok"; MNT=/tmp/gmsfix_sys; mkdir -p "$MNT"; mount -t ext4 -o rw "$SYS_BLK" "$MNT" || abort "SYSTEM baglanamadi"; MNT_CREATED=1; fi
+if [ -d "$MNT/system/product" ]; then SYS_ROOT="$MNT/system"; elif [ -d "$MNT/product" ]; then SYS_ROOT="$MNT"; else abort "product yok ($MNT)"; fi
+PROD="$SYS_ROOT/product"
+APEX=""; for a in "$PROD"/apex/com.google.android.gmssystem*.apex; do [ -f "$a" ] && APEX="$a" && break; done
+[ -n "$APEX" ] || abort "gmssystem APEX yok (once MindTheGapps kurun)"
+ui_print "- EROFS APEX cikariliyor..."
+rm -rf "$WORK"; mkdir -p "$WORK/out"
+unzip -o -q "$APEX" apex_payload.img -d "$WORK" || abort "apex_payload.img acilamadi"
+fsck.erofs --extract="$WORK/out" --overwrite --no-preserve "$WORK/apex_payload.img" >"$WORK/erofs.log" 2>&1 || { ERR=$(tail -n 1 "$WORK/erofs.log"); ui_print "$ERR"; abort "fsck.erofs basarisiz"; }
+rm -f "$WORK/apex_payload.img"
+APK=$(find "$WORK/out/priv-app" -type f -name "*.apk" | head -n 1)
+[ -f "$APK" ] || abort "GMS APK bulunamadi"
+APK_NAME=$(basename "$APK")
+DIR_NAME="${APK_NAME%.apk}"
+ui_print "- EROFS APEX siliniyor ve $APK_NAME kuruluyor..."
+rm -f "$APEX" "$PROD/etc/sysconfig/allowed_apex_com.google.android.gmssystem.xml"
+mkdir -p "$PROD/priv-app/$DIR_NAME" "$PROD/etc/permissions" "$PROD/etc/sysconfig"
+cp -f "$APK" "$PROD/priv-app/$DIR_NAME/$APK_NAME" || abort "APK kopyalanamadi"
+chown -R 0:0 "$PROD/priv-app/$DIR_NAME"; chmod 0755 "$PROD/priv-app/$DIR_NAME"; chmod 0644 "$PROD/priv-app/$DIR_NAME/$APK_NAME"
+chcon u:object_r:system_file:s0 "$PROD/priv-app/$DIR_NAME" "$PROD/priv-app/$DIR_NAME/$APK_NAME"
+ADDED="product/priv-app/$DIR_NAME/$APK_NAME"
+for sub in permissions sysconfig; do if [ -d "$WORK/out/etc/$sub" ]; then for x in "$WORK/out/etc/$sub"/*.xml; do [ -f "$x" ] || continue; xb=$(basename "$x"); cp -f "$x" "$PROD/etc/$sub/$xb" || abort "$xb kopyalanamadi"; chown 0:0 "$PROD/etc/$sub/$xb"; chmod 0644 "$PROD/etc/$sub/$xb"; chcon u:object_r:system_file:s0 "$PROD/etc/$sub/$xb"; ADDED="$ADDED
+product/etc/$sub/$xb"; done; fi; done
+ADDON="$SYS_ROOT/addon.d/30-gapps.sh"
+if [ -f "$ADDON" ]; then ui_print "- addon.d/30-gapps.sh guncelleniyor..."; TMP_AD="$WORK/30-gapps.sh"; grep -vE "product/apex/com\.google\.android\.gmssystem|allowed_apex_com\.google\.android\.gmssystem\.xml|product/priv-app/$DIR_NAME/|privapp_allowlist_com\.google\.android\.gmssystem\.xml|preinstalled_packages_com\.google\.android\.gmssystem\.xml" "$ADDON" > "$TMP_AD.1"; : > "$TMP_AD"; INS=0; while IFS= read -r line; do if [ "$line" = "EOF" ] && [ "$INS" = "0" ]; then printf "%s\n" "$ADDED" >> "$TMP_AD"; INS=1; fi; printf "%s\n" "$line" >> "$TMP_AD"; done < "$TMP_AD.1"; cp -f "$TMP_AD" "$ADDON"; chown 0:0 "$ADDON"; chmod 0755 "$ADDON"; chcon u:object_r:system_file:s0 "$ADDON"; fi
+sync; cleanup
+ui_print "Tamamlandi! GMS Core 3.18 cekirdek icin hazir."
+exit 0

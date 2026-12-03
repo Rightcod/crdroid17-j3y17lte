@@ -1,0 +1,808 @@
+diff --git a/bpf/dns_helper/DnsBpfHelper.cpp b/bpf/dns_helper/DnsBpfHelper.cpp
+index 835efee..38daff5 100644
+--- a/bpf/dns_helper/DnsBpfHelper.cpp
++++ b/bpf/dns_helper/DnsBpfHelper.cpp
+@@ -1,3 +1,7 @@
++
++#include <sys/utsname.h>
++#include <cstdio>
++static bool isLegacyPre49Dns(){struct utsname u;int a=0,b=0;return uname(&u)==0&&sscanf(u.release,"%d.%d",&a,&b)==2&&(a<4||(a==4&&b<9));}
+ /*
+  * Copyright (C) 2023 The Android Open Source Project
+  *
+@@ -56,6 +60,7 @@ static inline void waitForNetProgsLoaded() {
+ }
+ 
+ base::Result<void> DnsBpfHelper::init() {
++    if (::isLegacyPre49Dns()) return {};
+   if (!android::modules::sdklevel::IsAtLeastT()) {
+     LOG(INFO) << "performing Android S mainline NetBpfload magic!";
+     if (!mainlineNetBpfLoadDone()) {
+@@ -79,6 +84,7 @@ base::Result<void> DnsBpfHelper::init() {
+ }
+ 
+ base::Result<bool> DnsBpfHelper::isUidNetworkingBlocked(uid_t uid, bool metered) {
++    if (::isLegacyPre49Dns()) return false;
+   if (is_system_uid(uid)) return false;
+   if (!mConfigurationMap.isValid() || !mUidOwnerMap.isValid()) {
+     LOG(ERROR) << __func__
+diff --git a/bpf/headers/include/bpf/BpfMap.h b/bpf/headers/include/bpf/BpfMap.h
+index 00a6e76..b8a9f9a 100644
+--- a/bpf/headers/include/bpf/BpfMap.h
++++ b/bpf/headers/include/bpf/BpfMap.h
+@@ -15,6 +15,7 @@
+  */
+ 
+ #pragma once
++#include <sys/utsname.h>
+ 
+ #include <linux/bpf.h>
+ 
+@@ -110,6 +111,7 @@ class BpfMapRO {
+ 
+   protected:
+     void abortOnMismatch(bool writable) const {
++        struct utsname _u; if (uname(&_u) == 0 && _u.release[0] == '3' && _u.release[1] == '.') return;
+         if (!mMapFd.ok()) Abort(errno, "mMapFd %d is not valid", mMapFd.get());
+         if (isAtLeastKernelVersion(4, 14)) {
+             int flags = bpfGetFdMapFlags(mMapFd);
+diff --git a/bpf/headers/include/bpf/BpfRingbuf.h b/bpf/headers/include/bpf/BpfRingbuf.h
+index 8a99d29..a9d9ee1 100644
+--- a/bpf/headers/include/bpf/BpfRingbuf.h
++++ b/bpf/headers/include/bpf/BpfRingbuf.h
+@@ -21,6 +21,7 @@
+ #include <linux/bpf.h>
+ #include <poll.h>
+ #include <sys/epoll.h>
++#include <errno.h>
+ #include <sys/mman.h>
+ #include <utils/Log.h>
+ 
+@@ -73,6 +74,7 @@ class BpfRingbufBase {
+   bool wait(int timeout_ms = -1);
+ 
+   size_t maxCapacityBytes() const { return maxEntries(); }
++  bool isValid() const { return mRingFd.ok() && mDataPtr != nullptr; }
+ 
+   int epoll_ctl_add(int epfd, struct epoll_event *event) {
+     return epoll_ctl(epfd, EPOLL_CTL_ADD, mRingFd.get(), event);
+@@ -94,8 +96,12 @@ class BpfRingbufBase {
+   BpfRingbufBase(const char *path, size_t value_size)
+     : mValueSize(value_size) {
+     if (auto status = Init(path); !status.ok()) {
+-      ALOGE("BpfRingbuf init failed: %s", status.error().message().c_str());
+-      abort();
++      if (status.error().code() == ENOSYS || status.error().code() == ENOENT) {
++        ALOGW("BpfRingbuf init skipped on legacy kernel: %s", status.error().message().c_str());
++      } else {
++        ALOGE("BpfRingbuf init failed: %s", status.error().message().c_str());
++        abort();
++      }
+     }
+   }
+ 
+@@ -238,6 +244,7 @@ inline Result<void> BpfRingbufBase::Init(const char *path) {
+ }
+ 
+ inline bool BpfRingbufBase::isEmpty(void) {
++  if (!mRingFd.ok() || !mDataPtr) return true;
+   uint64_t prod_pos = mProducerPtr->load(std::memory_order_relaxed);
+   uint64_t cons_pos = mConsumerPtr->load(std::memory_order_relaxed);
+   return kernel_ulong_equal(prod_pos, cons_pos);
+@@ -245,6 +252,7 @@ inline bool BpfRingbufBase::isEmpty(void) {
+ 
+ // returns true if anything was discarded
+ inline bool BpfRingbufBase::discard(void) {
++  if (!mRingFd.ok() || !mDataPtr) return false;
+   uint64_t prod_pos = mProducerPtr->load(std::memory_order_acquire);
+   uint64_t cons_pos = mConsumerPtr->load(std::memory_order_relaxed);
+   mConsumerPtr->store(prod_pos, std::memory_order_release);
+@@ -252,6 +260,7 @@ inline bool BpfRingbufBase::discard(void) {
+ }
+ 
+ inline bool BpfRingbufBase::wait(int timeout_ms) {
++  if (!mRingFd.ok() || !mDataPtr) return false;
+   // possible optimization: if (!isEmpty()) return true;
+   struct pollfd pfd = {  // 1-element array
+     .fd = mRingFd.get(),
+@@ -262,6 +271,7 @@ inline bool BpfRingbufBase::wait(int timeout_ms) {
+ }
+ 
+ inline Result<int> BpfRingbufBase::ConsumeAll(const std::function<void(const void*)>& callback) {
++  if (!mRingFd.ok() || !mDataPtr) return 0;
+   int64_t count = 0;
+   uint64_t prod_pos = mProducerPtr->load(std::memory_order_acquire);
+   // Only userspace writes to mConsumerPtr, so no need to use std::memory_order_acquire
+diff --git a/bpf/loader/NetBpfLoad.cpp b/bpf/loader/NetBpfLoad.cpp
+index 7ba3247..a703f46 100644
+--- a/bpf/loader/NetBpfLoad.cpp
++++ b/bpf/loader/NetBpfLoad.cpp
+@@ -61,6 +61,9 @@
+ 
+ #include <com_android_tethering_readonly_flags.h>
+ 
++#include <sys/syscall.h>
++#include <cstdio>
++#include <cstring>
+ #define BPF_UTILS_MORE_IS_FOO_HELPERS
+ #include "BpfSyscallWrappers.h"
+ #include "bpf/BpfUtils.h"
+@@ -1894,7 +1897,44 @@ static int doLoad(char** argv, char * const envp[]) {
+ }  // namespace bpf
+ }  // namespace android
+ 
++
++// [a6lte / Linux 3.18] Legacy kernel (!CONFIG_BPF_SYSCALL) detection
++[[maybe_unused]] static bool isLegacyPre49Kernel() {
++    struct utsname uts {};
++    if (uname(&uts) == 0) {
++        int major = 0, minor = 0;
++        if (sscanf(uts.release, "%d.%d", &major, &minor) == 2) {
++            if (major < 4 || (major == 4 && minor < 9)) {
++                return true;
++            }
++        }
++    }
++#ifdef __NR_bpf
++    errno = 0;
++    long ret = syscall(__NR_bpf, 0, nullptr, 0);
++    if (ret < 0 && errno == ENOSYS) {
++        return true;
++    }
++#endif
++    return false;
++}
++
+ int main(int argc, char** argv, char * const envp[]) {
++
++    if (isLegacyPre49Kernel()) {
++        LOG(WARNING) << "Legacy kernel (< 4.9 or !CONFIG_BPF_SYSCALL): bypassing NetBpfLoad.";
++        const char* uprobestats_bin = "/apex/com.android.uprobestats/bin/uprobestatsbpfload";
++        if (access(uprobestats_bin, X_OK) == 0) {
++            const char* args[] = {uprobestats_bin, nullptr};
++            execve(args[0], const_cast<char**>(args), environ);
++            LOG(WARNING) << "execve(" << uprobestats_bin << ") failed: " << strerror(errno);
++        }
++        if (!android::base::SetProperty("bpf.progs_loaded", "1")) {
++            LOG(ERROR) << "Failed to set bpf.progs_loaded property to 1.";
++            return 1;
++        }
++        return 0;
++    }
+     if (android::bpf::isAtLeastT) {
+         InitLogging(argv, &KernelLogger);
+     } else {
+diff --git a/service/jni/com_android_server_connectivity_ClatCoordinator.cpp b/service/jni/com_android_server_connectivity_ClatCoordinator.cpp
+index 094b7c2..13e34b0 100644
+--- a/service/jni/com_android_server_connectivity_ClatCoordinator.cpp
++++ b/service/jni/com_android_server_connectivity_ClatCoordinator.cpp
+@@ -43,6 +43,9 @@
+ #include "libclat/clatutils.h"
+ #include "nativehelper/scoped_utf_chars.h"
+ 
++#include <sys/utsname.h>
++#include <sys/syscall.h>
++#include <cstdio>
+ // Sync from system/netd/server/NetdConstants.h
+ #define __INT_STRLEN(i) sizeof(#i)
+ #define _INT_STRLEN(i) __INT_STRLEN(i)
+@@ -50,6 +53,28 @@
+ 
+ #define DEVICEPREFIX "v4-"
+ 
++
++// [a6lte / Linux 3.18] Legacy kernel (!CONFIG_BPF_SYSCALL) detection
++[[maybe_unused]] static bool isLegacyPre49Kernel() {
++    struct utsname uts {};
++    if (uname(&uts) == 0) {
++        int major = 0, minor = 0;
++        if (sscanf(uts.release, "%d.%d", &major, &minor) == 2) {
++            if (major < 4 || (major == 4 && minor < 9)) {
++                return true;
++            }
++        }
++    }
++#ifdef __NR_bpf
++    errno = 0;
++    long ret = syscall(__NR_bpf, 0, nullptr, 0);
++    if (ret < 0 && errno == ENOSYS) {
++        return true;
++    }
++#endif
++    return false;
++}
++
+ namespace android {
+ 
+ static bool fatal = false;
+diff --git a/service/native/libs/libeventpolling/LocalNetEventHandler.cpp b/service/native/libs/libeventpolling/LocalNetEventHandler.cpp
+index 59c2844..2a86104 100644
+--- a/service/native/libs/libeventpolling/LocalNetEventHandler.cpp
++++ b/service/native/libs/libeventpolling/LocalNetEventHandler.cpp
+@@ -46,6 +46,7 @@ LocalNetEventHandler::LocalNetEventRingbuf *LocalNetEventHandler::GetRingbuf() {
+ // static
+ std::vector<uint32_t> LocalNetEventHandler::ConsumeAll() {
+     std::vector<uint32_t> uids_pids;
++    if (!GetRingbuf() || !GetRingbuf()->isValid()) return {};
+     base::Result<int> ret =
+         GetRingbuf()->ConsumeAll([&](const LocalNetNoteOp &event) {
+             uids_pids.push_back(event.uid);
+diff --git a/service/native/libs/libeventpolling/include/libeventpolling/LocalNetEventHandler.h b/service/native/libs/libeventpolling/include/libeventpolling/LocalNetEventHandler.h
+index ce46620..1e63386 100644
+--- a/service/native/libs/libeventpolling/include/libeventpolling/LocalNetEventHandler.h
++++ b/service/native/libs/libeventpolling/include/libeventpolling/LocalNetEventHandler.h
+@@ -18,6 +18,7 @@
+ 
+ #include <vector>
+ 
++#include <sys/eventfd.h>
+ #include <android-base/unique_fd.h>
+ #include <bpf/RingbufEventPoller.h>
+ 
+@@ -52,6 +53,9 @@ class LocalNetEventHandler {
+             : BpfRingbuf<LocalNetNoteOp>(path) {}
+ 
+         android::base::unique_fd GetDuplicateFd() {
++            if (!mRingFd.ok()) {
++                return android::base::unique_fd(eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC));
++            }
+             return android::base::unique_fd(
+                 fcntl(mRingFd.get(), F_DUPFD_CLOEXEC, 0));
+         }
+diff --git a/service/src/com/android/server/BpfNetMaps.java b/service/src/com/android/server/BpfNetMaps.java
+index 91c8e93..9978562 100644
+--- a/service/src/com/android/server/BpfNetMaps.java
++++ b/service/src/com/android/server/BpfNetMaps.java
+@@ -164,6 +164,25 @@ import java.util.function.Predicate;
+  * @hide
+  */
+ public class BpfNetMaps {
++
++    private static final boolean sIsBpfSupported = checkIsBpfSupported();
++
++    private static boolean checkIsBpfSupported() {
++        try {
++            final String release = android.system.Os.uname().release;
++            final String[] parts = release.split("\\.");
++            final int major = Integer.parseInt(parts[0]);
++            final int minor = Integer.parseInt(parts[1].replaceAll("[^0-9].*$", ""));
++            if (major < 4 || (major == 4 && minor < 9)) {
++                android.util.Log.w(TAG, "Legacy kernel " + release + ": BpfNetMaps disabled");
++                return false;
++            }
++        } catch (Throwable t) {
++            android.util.Log.w(TAG, "Kernel parse failed, disabling BpfNetMaps", t);
++            return false;
++        }
++        return new java.io.File("/sys/fs/bpf/netd_shared/map_netd_configuration_map").exists();
++    }
+     static {
+         if (SdkLevel.isAtLeastT()) {
+             System.loadLibrary("service-connectivity");
+@@ -245,6 +264,7 @@ public class BpfNetMaps {
+      * value is process stable.
+      */
+     public boolean isUidMigrationEnabled() {
++        if (!sIsBpfSupported) return false;
+         return sPermissionMapUidMigrationEnabled;
+     }
+ 
+@@ -253,6 +273,7 @@ public class BpfNetMaps {
+      * value is process stable.
+      */
+     public boolean isLoopbackAccessMetricsEnabled() {
++        if (!sIsBpfSupported) return false;
+         return sLoopbackAccessMetricsEnabled;
+     }
+ 
+@@ -261,6 +282,7 @@ public class BpfNetMaps {
+      * flag value is process stable.
+      */
+     public boolean isLoopbackChecksEnabled() {
++        if (!sIsBpfSupported) return false;
+         return sLoopbackChecksEnabled;
+     }
+ 
+@@ -269,6 +291,7 @@ public class BpfNetMaps {
+      * value is process stable.
+      */
+     public boolean isLocalNetMetricsEnabled() {
++        if (!sIsBpfSupported) return false;
+         return sBetaMetricsEnabled;
+     }
+ 
+@@ -276,6 +299,7 @@ public class BpfNetMaps {
+      * Get android.permission.flags.Flags#accessLocalNetworkPermissionEnabled()
+      */
+     public boolean isAccessLocalNetworkPermissionEnabled() {
++        if (!sIsBpfSupported) return false;
+         return mDeps.isAccessLocalNetworkPermissionEnabled();
+     }
+ 
+@@ -283,10 +307,12 @@ public class BpfNetMaps {
+      * Enable new permission propagation API when uid migration is enabled
+      */
+     public boolean isPermissionPropagationEnabled() {
++        if (!sIsBpfSupported) return false;
+         return sPermissionMapUidMigrationEnabled && mDeps.isAccessLocalNetworkPermissionEnabled();
+     }
+ 
+     public static boolean isL4sSupported() {
++        if (!sIsBpfSupported) return false;
+         return sL4sSupported;
+     }
+ 
+@@ -295,6 +321,7 @@ public class BpfNetMaps {
+      */
+     @VisibleForTesting
+     public static void setConfigurationMapForTest(IBpfMap<S32, U32> configurationMap) {
++        if (!sIsBpfSupported) return;
+         sConfigurationMap = configurationMap;
+     }
+ 
+@@ -303,6 +330,7 @@ public class BpfNetMaps {
+      */
+     @VisibleForTesting
+     public static void setUidOwnerMapForTest(IBpfMap<S32, UidOwnerValue> uidOwnerMap) {
++        if (!sIsBpfSupported) return;
+         sUidOwnerMap = uidOwnerMap;
+     }
+ 
+@@ -311,6 +339,7 @@ public class BpfNetMaps {
+      */
+     @VisibleForTesting
+     public static void setUidPermissionMapForTest(IBpfMap<S32, U8> uidPermissionMap) {
++        if (!sIsBpfSupported) return;
+         sUidPermissionMap = uidPermissionMap;
+     }
+ 
+@@ -320,6 +349,7 @@ public class BpfNetMaps {
+     @VisibleForTesting
+     public static void setUidPermissionChunkMapForTest(
+         IBpfMap<S32, UidPermissionChunk> uidPermissionChunkMap) {
++        if (!sIsBpfSupported) return;
+         sUidPermissionChunkMap = uidPermissionChunkMap;
+     }
+ 
+@@ -329,6 +359,7 @@ public class BpfNetMaps {
+     @VisibleForTesting
+     public static void setCookieTagMapForTest(
+             IBpfMap<S64, CookieTagMapValue> cookieTagMap) {
++        if (!sIsBpfSupported) return;
+         sCookieTagMap = cookieTagMap;
+     }
+ 
+@@ -337,6 +368,7 @@ public class BpfNetMaps {
+      */
+     @VisibleForTesting
+     public static void setDataSaverEnabledMapForTest(IBpfMap<S32, U8> dataSaverEnabledMap) {
++        if (!sIsBpfSupported) return;
+         sDataSaverEnabledMap = dataSaverEnabledMap;
+     }
+ 
+@@ -346,6 +378,7 @@ public class BpfNetMaps {
+     @VisibleForTesting
+     public static void setUidMigrationEnabledBpfBooleanForTest(
+             BpfBoolean uidMigrationEnabledBpfBoolean) {
++        if (!sIsBpfSupported) return;
+         sUidMigrationEnabledBpfBoolean = uidMigrationEnabledBpfBoolean;
+     }
+ 
+@@ -355,6 +388,7 @@ public class BpfNetMaps {
+     @VisibleForTesting
+     public static void setLoopbackAccessMetricsEnabledBpfBooleanForTest(
+             BpfBoolean loopbackAccessMetricsEnabledBpfBoolean) {
++        if (!sIsBpfSupported) return;
+         sLoopbackAccessMetricsEnabledBpfBoolean = loopbackAccessMetricsEnabledBpfBoolean;
+     }
+ 
+@@ -364,6 +398,7 @@ public class BpfNetMaps {
+     @VisibleForTesting
+     public static void setLoopbackChecksEnabledBpfBooleanForTest(
+             BpfBoolean loopbackChecksEnabledBpfBoolean) {
++        if (!sIsBpfSupported) return;
+         sLoopbackChecksEnabledBpfBoolean = loopbackChecksEnabledBpfBoolean;
+     }
+ 
+@@ -373,6 +408,7 @@ public class BpfNetMaps {
+     @VisibleForTesting
+     public static void setLocalNetNoteOpsEnabledBpfBooleanForTest(
+             BpfBoolean localNetNoteOpsEnabledBpfBoolean) {
++        if (!sIsBpfSupported) return;
+         sLocalNetNoteOpsEnabledBpfBoolean = localNetNoteOpsEnabledBpfBoolean;
+     }
+ 
+@@ -382,6 +418,7 @@ public class BpfNetMaps {
+     @VisibleForTesting
+     public static void setPermissionPropagationEnabledBpfBooleanForTest(
+             BpfBoolean permissionPropagationEnabledBpfBoolean) {
++        if (!sIsBpfSupported) return;
+         sPermissionPropagationEnabledBpfBoolean = permissionPropagationEnabledBpfBoolean;
+     }
+ 
+@@ -391,6 +428,7 @@ public class BpfNetMaps {
+     @VisibleForTesting
+     public static void setIngressDiscardMapForTest(
+             IBpfMap<IngressDiscardKey, IngressDiscardValue> ingressDiscardMap) {
++        if (!sIsBpfSupported) return;
+         sIngressDiscardMap = ingressDiscardMap;
+     }
+ 
+@@ -400,6 +438,7 @@ public class BpfNetMaps {
+     @VisibleForTesting
+     public static void setLocalNetAccessMapForTest(
+             IBpfMap<LocalNetAccessKey, Bool> localNetAccessMap) {
++        if (!sIsBpfSupported) return;
+         synchronized (sLocalNetAccessLock) {
+             sLocalNetAccessMap = localNetAccessMap;
+         }
+@@ -411,6 +450,7 @@ public class BpfNetMaps {
+     @VisibleForTesting
+     public static void setLocalNetBlockedUidMapForTest(
+             IBpfMap<U32, Bool> localNetBlockedUidMap) {
++        if (!sIsBpfSupported) return;
+         sLocalNetBlockedUidMap = localNetBlockedUidMap;
+     }
+ 
+@@ -620,6 +660,7 @@ public class BpfNetMaps {
+ 
+     @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+     private static void initBpfMaps(final Dependencies deps) {
++        if (!sIsBpfSupported) return;
+         if (sConfigurationMap == null) {
+             sConfigurationMap = getConfigurationMap();
+         }
+@@ -820,6 +861,7 @@ public class BpfNetMaps {
+      */
+     private static synchronized void ensureInitialized(final Context context,
+             final Dependencies deps) {
++        if (!sIsBpfSupported) return;
+         if (sInitialized) return;
+         sPermissionMapUidMigrationEnabled = deps.isPermissionMapUidMigrationEnabled();
+         sLoopbackAccessMetricsEnabled = deps.isLoopbackAccessMetricsEnabled();
+@@ -990,36 +1032,42 @@ public class BpfNetMaps {
+     }
+ 
+     private void maybeThrow(final int err, final String msg) {
++        if (!sIsBpfSupported) return;
+         if (err != 0) {
+             throw new ServiceSpecificException(err, msg + ": " + Os.strerror(err));
+         }
+     }
+ 
+     private void throwIfPreT(final String msg) {
++        if (!sIsBpfSupported) return;
+         if (!SdkLevel.isAtLeastT()) {
+             throw new UnsupportedOperationException(msg);
+         }
+     }
+ 
+     private void throwIfPre25Q2(final String msg) {
++        if (!sIsBpfSupported) return;
+         if (!isAtLeastB()) {
+             throw new UnsupportedOperationException(msg);
+         }
+     }
+ 
+     private void throwIfL4sNotSupported() {
++        if (!sIsBpfSupported) return;
+         if (!sL4sSupported) {
+             throw new UnsupportedOperationException("L4S not supported on this device");
+         }
+     }
+ 
+     private void throwIfUidMigrationIsDisabled(final String msg) {
++        if (!sIsBpfSupported) return;
+         if (!isUidMigrationEnabled()) {
+             throw new UnsupportedOperationException(msg);
+         }
+     }
+ 
+     private void removeRule(final int uid, final long match, final String caller) {
++        if (!sIsBpfSupported) return;
+         try {
+             synchronized (sUidOwnerMap) {
+                 final UidOwnerValue oldMatch = sUidOwnerMap.getValue(new S32(uid));
+@@ -1047,6 +1095,7 @@ public class BpfNetMaps {
+     }
+ 
+     private void addRule(final int uid, final long match, final int iif, final String caller) {
++        if (!sIsBpfSupported) return;
+         if (match != IIF_MATCH && iif != 0) {
+             throw new ServiceSpecificException(EINVAL,
+                     "Non-interface match must have zero interface index");
+@@ -1077,6 +1126,7 @@ public class BpfNetMaps {
+     }
+ 
+     private void addRule(final int uid, final long match, final String caller) {
++        if (!sIsBpfSupported) return;
+         addRule(uid, match, 0 /* iif */, caller);
+     }
+ 
+@@ -1091,6 +1141,7 @@ public class BpfNetMaps {
+      */
+     @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+     public void setChildChain(final int childChain, final boolean enable) {
++        if (!sIsBpfSupported) return;
+         if (sBpfUnavailable) return;
+         throwIfPreT("setChildChain is not available on pre-T devices");
+ 
+@@ -1124,6 +1175,7 @@ public class BpfNetMaps {
+     }
+ 
+     private Set<Integer> asSet(final int[] uids) {
++        if (!sIsBpfSupported) return java.util.Collections.emptySet();
+         final Set<Integer> uidSet = new ArraySet<>();
+         for (final int uid : uids) {
+             uidSet.add(uid);
+@@ -1142,6 +1194,7 @@ public class BpfNetMaps {
+      */
+     @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+     public void replaceUidChain(final int chain, final int[] uids) {
++        if (!sIsBpfSupported) return;
+         if (sBpfUnavailable) return;
+         throwIfPreT("replaceUidChain is not available on pre-T devices");
+ 
+@@ -1191,6 +1244,7 @@ public class BpfNetMaps {
+      */
+     @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+     public void setUidRule(final int childChain, final int uid, final int firewallRule) {
++        if (!sIsBpfSupported) return;
+         if (sBpfUnavailable) return;
+         throwIfPreT("setUidRule is not available on pre-T devices");
+ 
+@@ -1218,12 +1272,14 @@ public class BpfNetMaps {
+      */
+     @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+     public int getUidRule(final int childChain, final int uid) {
++        if (!sIsBpfSupported) return 0;
+         if (sBpfUnavailable) return FIREWALL_RULE_ALLOW;
+         return BpfNetMapsUtils.getUidRule(sUidOwnerMap, childChain, uid);
+     }
+ 
+     @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+     private Set<Integer> getUidsMatchEnabled(final int childChain) throws ErrnoException {
++        if (!sIsBpfSupported) return java.util.Collections.emptySet();
+         final long match = getMatchByFirewallChain(childChain);
+         Set<Integer> uids = new ArraySet<>();
+         synchronized (sUidOwnerMap) {
+@@ -1343,6 +1399,7 @@ public class BpfNetMaps {
+      *                                  cause of the failure.
+      */
+     public void removeUidInterfaceRules(final int[] uids) throws RemoteException {
++        if (!sIsBpfSupported) return;
+         if (sBpfUnavailable) return;
+         if (!SdkLevel.isAtLeastT()) {
+             mNetd.firewallRemoveUidInterfaceRules(uids);
+@@ -1368,6 +1425,7 @@ public class BpfNetMaps {
+      */
+     @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+     public void updateUidLockdownRule(final int uid, final boolean add) {
++        if (!sIsBpfSupported) return;
+         if (sBpfUnavailable) return;
+         throwIfPreT("updateUidLockdownRule is not available on pre-T devices");
+ 
+@@ -1387,6 +1445,7 @@ public class BpfNetMaps {
+      */
+     @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+     public void swapActiveStatsMap() {
++        if (!sIsBpfSupported) return;
+         if (sBpfUnavailable) return;
+         throwIfPreT("swapActiveStatsMap is not available on pre-T devices");
+ 
+@@ -1449,6 +1508,7 @@ public class BpfNetMaps {
+      * @throws RemoteException when netd has crashed.
+      */
+     public void setNetPermForUids(final int permissions, final int[] uids) throws RemoteException {
++        if (!sIsBpfSupported) return;
+         if (sBpfUnavailable) return;
+         if (!SdkLevel.isAtLeastT()) {
+             logAndSendNetPermToNetd(permissions, uids);
+@@ -1824,6 +1884,7 @@ public class BpfNetMaps {
+     @RequiresApi(Build.VERSION_CODES.CUR_DEVELOPMENT)
+     public void removeLocalNetAccess(final int lpmBitlen, @Nullable final String iface,
+             final InetAddress address, final int protocol, final int remotePort) {
++        if (!sIsBpfSupported) return;
+         if (sBpfUnavailable) return;
+         throwIfPre25Q2("removeLocalNetAccess is not available on pre-B devices");
+         final int ifIndex;
+@@ -1865,6 +1926,7 @@ public class BpfNetMaps {
+     @RequiresApi(Build.VERSION_CODES.CUR_DEVELOPMENT)
+     public boolean getLocalNetAccess(final int lpmBitlen, @Nullable final String iface,
+             final InetAddress address, final int protocol, final int remotePort) {
++        if (!sIsBpfSupported) return false;
+         if (sBpfUnavailable) return true;
+         throwIfPre25Q2("getLocalNetAccess is not available on pre-B devices");
+         final int ifIndex;
+@@ -1899,6 +1961,7 @@ public class BpfNetMaps {
+      * @param enabled The new status for L4S. Must be true or false.
+      */
+     public void setL4sEnabled(boolean enabled) {
++        if (!sIsBpfSupported) return;
+         if (sBpfUnavailable) return;
+         throwIfL4sNotSupported();
+ 
+@@ -1915,6 +1978,7 @@ public class BpfNetMaps {
+      * @return The current L4S enabled status.
+      */
+     public boolean isL4sEnabled() {
++        if (!sIsBpfSupported) return false;
+         if (sBpfUnavailable) return false;
+         throwIfL4sNotSupported();
+ 
+@@ -1932,6 +1996,7 @@ public class BpfNetMaps {
+      */
+     @RequiresApi(Build.VERSION_CODES.CUR_DEVELOPMENT)
+     public void addUidToLocalNetBlockMap(final int uid) {
++        if (!sIsBpfSupported) return;
+         if (sBpfUnavailable) return;
+         throwIfPre25Q2("addUidToLocalNetBlockMap is not available on pre-B devices");
+         try {
+@@ -1947,6 +2012,7 @@ public class BpfNetMaps {
+      */
+     @RequiresApi(Build.VERSION_CODES.CUR_DEVELOPMENT)
+     public boolean isUidBlockedFromUsingLocalNetwork(final int uid) {
++        if (!sIsBpfSupported) return false;
+         if (sBpfUnavailable) return false;
+         throwIfPre25Q2("isUidBlockedFromUsingLocalNetwork is not available on pre-B devices");
+         try {
+@@ -1965,6 +2031,7 @@ public class BpfNetMaps {
+      */
+     @RequiresApi(Build.VERSION_CODES.CUR_DEVELOPMENT)
+     public void removeUidFromLocalNetBlockMap(final int uid) {
++        if (!sIsBpfSupported) return;
+         if (sBpfUnavailable) return;
+         throwIfPre25Q2("removeUidFromLocalNetBlockMap is not available on pre-B devices");
+         try {
+@@ -2045,6 +2112,7 @@ public class BpfNetMaps {
+      */
+     @RequiresApi(Build.VERSION_CODES.BAKLAVA)
+     public void removeLocalNetHostAllowlistForInterface(final int ifIndex) {
++        if (!sIsBpfSupported) return;
+         if (sBpfUnavailable) return;
+         throwIfPre25Q2("removeLocalNetHostAllowlistForInterface is not available on pre-B devices");
+         synchronized (sLocalNetAccessLock) {
+@@ -2077,6 +2145,7 @@ public class BpfNetMaps {
+      */
+     @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+     public int getNetPermForUid(final int uid) {
++        if (!sIsBpfSupported) return 0;
+         if (sBpfUnavailable) return TRAFFIC_PERMISSION_INTERNET;
+         if (isUidMigrationEnabled()) {
+             final int chunkPermissions = getChunkPermForUid(uid);
+@@ -2104,6 +2173,7 @@ public class BpfNetMaps {
+     @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+     @VisibleForTesting
+     public int getChunkPermForUid(final int uid) {
++        if (!sIsBpfSupported) return 0;
+         if (sBpfUnavailable) return PERMISSION_BIT_NONE;
+         throwIfUidMigrationIsDisabled(
+             "getChunkPermForUid is not available when flag" +
+@@ -2134,6 +2204,7 @@ public class BpfNetMaps {
+      */
+     @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+     public void setDataSaverEnabled(boolean enable) {
++        if (!sIsBpfSupported) return;
+         if (sBpfUnavailable) return;
+         throwIfPreT("setDataSaverEnabled is not available on pre-T devices");
+ 
+@@ -2154,6 +2225,7 @@ public class BpfNetMaps {
+      */
+     @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+     public void setIngressDiscardRule(final InetAddress address, final String iface) {
++        if (!sIsBpfSupported) return;
+         if (sBpfUnavailable) return;
+         throwIfPreT("setIngressDiscardRule is not available on pre-T devices");
+         final int ifIndex = mDeps.getIfIndex(iface);
+@@ -2178,6 +2250,7 @@ public class BpfNetMaps {
+      */
+     @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+     public void removeIngressDiscardRule(final InetAddress address) {
++        if (!sIsBpfSupported) return;
+         if (sBpfUnavailable) return;
+         throwIfPreT("removeIngressDiscardRule is not available on pre-T devices");
+         try {
+@@ -2195,6 +2268,7 @@ public class BpfNetMaps {
+      */
+     @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+     public int getUidNetworkingBlockedReasons(final int uid) {
++        if (!sIsBpfSupported) return 0;
+         if (sBpfUnavailable) return BLOCKED_REASON_NONE;
+         return BpfNetMapsUtils.getUidNetworkingBlockedReasons(uid,
+                 sConfigurationMap, sUidOwnerMap, sDataSaverEnabledMap);
+@@ -2208,6 +2282,7 @@ public class BpfNetMaps {
+      */
+     @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+     public boolean isUidRestrictedOnMeteredNetworks(final int uid) {
++        if (!sIsBpfSupported) return false;
+         final int blockedReasons = getUidNetworkingBlockedReasons(uid);
+         return (blockedReasons & BLOCKED_METERED_REASON_MASK) != BLOCKED_REASON_NONE;
+     }
+@@ -2227,6 +2302,7 @@ public class BpfNetMaps {
+      */
+     @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+     public boolean isUidNetworkingBlocked(final int uid, boolean isNetworkMetered) {
++        if (!sIsBpfSupported) return false;
+         if (sBpfUnavailable) return false;
+         return BpfNetMapsUtils.isUidNetworkingBlocked(uid, isNetworkMetered,
+                 sConfigurationMap, sUidOwnerMap, sDataSaverEnabledMap);
+@@ -2235,6 +2311,7 @@ public class BpfNetMaps {
+     /** Register callback for statsd to pull atom. */
+     @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+     public void setPullAtomCallback(final Context context) {
++        if (!sIsBpfSupported) return;
+         if (sBpfUnavailable) return;
+         throwIfPreT("setPullAtomCallback is not available on pre-T devices");
+ 
+@@ -2254,6 +2331,7 @@ public class BpfNetMaps {
+     }
+ 
+     private int getAppidPermissionCount() throws ErrnoException {
++        if (!sIsBpfSupported) return 0;
+         // forEach could restart iteration from the beginning if there is a concurrent entry
+         // deletion. So using Set to count the number of entry in the map.
+         Set<Integer> keySet = new ArraySet<>();
+@@ -2264,6 +2342,7 @@ public class BpfNetMaps {
+     /** Callback for StatsManager#setPullAtomCallback */
+     @VisibleForTesting
+     public int pullBpfMapInfoAtom(final int atomTag, final List<StatsEvent> data) {
++        if (!sIsBpfSupported) return 0;
+         if (sBpfUnavailable) return StatsManager.PULL_SKIP;
+         if (atomTag != NETWORK_BPF_MAP_INFO) {
+             Log.e(TAG, "Unexpected atom tag: " + atomTag);
+@@ -2306,6 +2385,7 @@ public class BpfNetMaps {
+     }
+ 
+     private String permissionsInChunkToString(int permissions) {
++        if (!sIsBpfSupported) return null;
+         if (permissions < 0 || permissions > UID_PERMISSION_MASK) {
+             return "PERMISSION_UNKNOWN(" + permissions + ")";
+         }
+@@ -2339,6 +2419,7 @@ public class BpfNetMaps {
+ 
+     @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+     private void dumpOwnerMatchConfig(final IndentingPrintWriter pw) {
++        if (!sIsBpfSupported) return;
+         try {
+             final long match = sConfigurationMap.getValue(UID_RULES_CONFIGURATION_KEY).val;
+             pw.println("current ownerMatch configuration: " + match + " " + matchToString(match));
+@@ -2348,6 +2429,7 @@ public class BpfNetMaps {
+     }
+ 
+     private void dumpCurrentStatsMapConfig(final IndentingPrintWriter pw) {
++        if (!sIsBpfSupported) return;
+         try {
+             final long config = sConfigurationMap.getValue(CURRENT_STATS_MAP_CONFIGURATION_KEY).val;
+             final String currentStatsMap =
+@@ -2359,6 +2441,7 @@ public class BpfNetMaps {
+     }
+ 
+     private void dumpDataSaverConfig(final IndentingPrintWriter pw) {
++        if (!sIsBpfSupported) return;
+         try {
+             final short config = sDataSaverEnabledMap.getValue(DATA_SAVER_ENABLED_KEY).val;
+             // Any non-zero value converted from short to boolean is true by convention.
+@@ -2370,6 +2453,7 @@ public class BpfNetMaps {
+ 
+     @GuardedBy("sLocalNetAccessLock")
+     private void incrementLnpGenerationId(boolean expectEven) throws IllegalStateException {
++        if (!sIsBpfSupported) return;
+         if (expectEven != ((sLnpGenerationID & 1) == 0)) {
+             throw new IllegalStateException(
+                     "Parity error in the local net cache generation ID. This should never happen.");
+@@ -2384,6 +2468,7 @@ public class BpfNetMaps {
+ 
+     @GuardedBy("sLocalNetAccessLock")
+     private void updateLocalNetAccessMap(final LocalNetAccessKey key, final boolean isAllowed) {
++        if (!sIsBpfSupported) return;
+         int eventType =
+                 CORE_NETWORKING_CRITICAL_COUNTS_EVENT_OCCURRED__EVENT_TYPE__CRITICAL_COUNTS_EVENT_TYPE_LNP_TRIE_NET_OK;
+         try {
+@@ -2507,6 +2592,7 @@ public class BpfNetMaps {
+     @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+     public void dump(final IndentingPrintWriter pw, final FileDescriptor fd, boolean verbose)
+             throws IOException, ServiceSpecificException {
++        if (!sIsBpfSupported) return;
+         if (sBpfUnavailable) {
+             pw.println("TrafficController");
+             pw.println("BPF unavailable (ro.kernel.ebpf.supported=false)");

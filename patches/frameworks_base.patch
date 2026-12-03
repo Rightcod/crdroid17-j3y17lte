@@ -1,0 +1,431 @@
+diff --git a/libs/hwui/jni/Bitmap.cpp b/libs/hwui/jni/Bitmap.cpp
+index 2a6ab641be21..46662483ff6d 100644
+--- a/libs/hwui/jni/Bitmap.cpp
++++ b/libs/hwui/jni/Bitmap.cpp
+@@ -944,6 +944,27 @@ static jobject Bitmap_createFromParcel(JNIEnv* env, jobject, jobject parcel) {
+                 void* addr = mmap(nullptr, size, flags, MAP_SHARED, fd.get(), 0);
+                 if (addr == MAP_FAILED) {
+                     const int err = errno;
++                    void* ro = mmap(nullptr, size, PROT_READ, MAP_SHARED, fd.get(), 0);
++                    if (ro == MAP_FAILED) ro = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd.get(), 0);
++                    if (ro != MAP_FAILED) {
++                        nativeBitmap = Bitmap::allocateHeapBitmap(allocationSize, imageInfo, rowBytes);
++                        if (nativeBitmap) { memcpy(nativeBitmap->pixels(), ro, allocationSize); munmap(ro, size); return STATUS_OK; }
++                        munmap(ro, size);
++                    } else {
++                        nativeBitmap = Bitmap::allocateHeapBitmap(allocationSize, imageInfo, rowBytes);
++                        if (nativeBitmap) {
++                            size_t off = 0;
++                            char* dst = reinterpret_cast<char*>(nativeBitmap->pixels());
++                            while (off < allocationSize) {
++                                ssize_t n = pread(fd.get(), dst + off, allocationSize - off, static_cast<off_t>(off));
++                                if (n < 0 && errno == EINTR) continue;
++                                if (n <= 0) break;
++                                off += static_cast<size_t>(n);
++                            }
++                            if (off == allocationSize) return STATUS_OK;
++                            nativeBitmap.reset();
++                        }
++                    }
+                     ALOGW("mmap failed, error %d (%s)", err, strerror(err));
+                     return STATUS_NO_MEMORY;
+                 }
+diff --git a/packages/SettingsLib/ActionButtonsPreference/res/layout-v36/settingslib_expressive_action_buttons.xml b/packages/SettingsLib/ActionButtonsPreference/res/layout-v36/settingslib_expressive_action_buttons.xml
+index b360f2f36697..b5d255469298 100644
+--- a/packages/SettingsLib/ActionButtonsPreference/res/layout-v36/settingslib_expressive_action_buttons.xml
++++ b/packages/SettingsLib/ActionButtonsPreference/res/layout-v36/settingslib_expressive_action_buttons.xml
+@@ -40,7 +40,7 @@
+             android:importantForAccessibility="no"/>
+         <TextView
+             android:id="@+id/text1"
+-            style="@style/SettingsLibActionButton.Expressive.Label"
++            android:layout_width="match_parent"            android:layout_height="wrap_content"            style="@style/SettingsLibActionButton.Expressive.Label"
+             android:layout_marginTop="@dimen/settingslib_expressive_space_extrasmall3"
+             android:importantForAccessibility="no"
+             android:lineBreakWordStyle="phrase"
+@@ -64,7 +64,7 @@
+             android:importantForAccessibility="no"/>
+         <TextView
+             android:id="@+id/text2"
+-            style="@style/SettingsLibActionButton.Expressive.Label"
++            android:layout_width="match_parent"            android:layout_height="wrap_content"            style="@style/SettingsLibActionButton.Expressive.Label"
+             android:layout_marginTop="@dimen/settingslib_expressive_space_extrasmall3"
+             android:importantForAccessibility="no"
+             android:lineBreakWordStyle="phrase"
+@@ -88,7 +88,7 @@
+             android:importantForAccessibility="no"/>
+         <TextView
+             android:id="@+id/text3"
+-            style="@style/SettingsLibActionButton.Expressive.Label"
++            android:layout_width="match_parent"            android:layout_height="wrap_content"            style="@style/SettingsLibActionButton.Expressive.Label"
+             android:layout_marginTop="@dimen/settingslib_expressive_space_extrasmall3"
+             android:importantForAccessibility="no"
+             android:lineBreakWordStyle="phrase"
+@@ -112,7 +112,7 @@
+             android:importantForAccessibility="no"/>
+         <TextView
+             android:id="@+id/text4"
+-            style="@style/SettingsLibActionButton.Expressive.Label"
++            android:layout_width="match_parent"            android:layout_height="wrap_content"            style="@style/SettingsLibActionButton.Expressive.Label"
+             android:layout_marginTop="@dimen/settingslib_expressive_space_extrasmall3"
+             android:importantForAccessibility="no"
+             android:lineBreakWordStyle="phrase"
+diff --git a/packages/SettingsLib/BannerMessagePreference/res/layout-v36/settingslib_expressive_banner_message.xml b/packages/SettingsLib/BannerMessagePreference/res/layout-v36/settingslib_expressive_banner_message.xml
+index 2c67506a8ac8..2cf8a5b25a32 100644
+--- a/packages/SettingsLib/BannerMessagePreference/res/layout-v36/settingslib_expressive_banner_message.xml
++++ b/packages/SettingsLib/BannerMessagePreference/res/layout-v36/settingslib_expressive_banner_message.xml
+@@ -110,7 +110,7 @@
+                     <com.google.android.material.button.MaterialButton
+                         android:id="@+id/banner_negative_btn"
+                         android:layout_weight="1"
+-                        style="@style/Banner.NegativeButton.SettingsLib.Expressive"/>
++                        android:layout_width="match_parent"                        android:layout_height="wrap_content"                        style="@style/Banner.NegativeButton.SettingsLib.Expressive"/>
+                     <Space
+                         android:id="@+id/banner_button_space"
+                         android:layout_width="@dimen/settingslib_expressive_space_extrasmall4"
+@@ -118,7 +118,7 @@
+                     <com.google.android.material.button.MaterialButton
+                         android:id="@+id/banner_positive_btn"
+                         android:layout_weight="1"
+-                        style="@style/Banner.PositiveButton.SettingsLib.Expressive"/>
++                        android:layout_width="match_parent"                        android:layout_height="wrap_content"                        style="@style/Banner.PositiveButton.SettingsLib.Expressive"/>
+                 </LinearLayout>
+             </LinearLayout>
+ 
+diff --git a/packages/SettingsLib/ButtonPreference/res/layout/settingslib_expressive_button_filled.xml b/packages/SettingsLib/ButtonPreference/res/layout/settingslib_expressive_button_filled.xml
+index 2b83a3898f29..b7e76b0a118c 100644
+--- a/packages/SettingsLib/ButtonPreference/res/layout/settingslib_expressive_button_filled.xml
++++ b/packages/SettingsLib/ButtonPreference/res/layout/settingslib_expressive_button_filled.xml
+@@ -23,6 +23,6 @@
+ 
+     <com.google.android.material.button.MaterialButton
+         android:id="@+id/settingslib_button"
+-        style="@style/SettingsLibButtonStyle.Expressive.Filled" />
++        android:layout_width="wrap_content"        android:layout_height="wrap_content"        style="@style/SettingsLibButtonStyle.Expressive.Filled" />
+ 
+ </LinearLayout>
+diff --git a/packages/SettingsLib/ButtonPreference/res/layout/settingslib_expressive_button_filled_extra.xml b/packages/SettingsLib/ButtonPreference/res/layout/settingslib_expressive_button_filled_extra.xml
+index 07de7208db48..f5c693c1bcef 100644
+--- a/packages/SettingsLib/ButtonPreference/res/layout/settingslib_expressive_button_filled_extra.xml
++++ b/packages/SettingsLib/ButtonPreference/res/layout/settingslib_expressive_button_filled_extra.xml
+@@ -23,6 +23,6 @@
+ 
+     <com.google.android.material.button.MaterialButton
+         android:id="@+id/settingslib_button"
+-        style="@style/SettingsLibButtonStyle.Expressive.Filled.Extra" />
++        android:layout_width="match_parent"        android:layout_height="wrap_content"        style="@style/SettingsLibButtonStyle.Expressive.Filled.Extra" />
+ 
+ </LinearLayout>
+diff --git a/packages/SettingsLib/ButtonPreference/res/layout/settingslib_expressive_button_filled_large.xml b/packages/SettingsLib/ButtonPreference/res/layout/settingslib_expressive_button_filled_large.xml
+index cefdbd8de72c..281a4d09b5fe 100644
+--- a/packages/SettingsLib/ButtonPreference/res/layout/settingslib_expressive_button_filled_large.xml
++++ b/packages/SettingsLib/ButtonPreference/res/layout/settingslib_expressive_button_filled_large.xml
+@@ -23,6 +23,6 @@
+ 
+     <com.google.android.material.button.MaterialButton
+         android:id="@+id/settingslib_button"
+-        style="@style/SettingsLibButtonStyle.Expressive.Filled.Large" />
++        android:layout_width="wrap_content"        android:layout_height="wrap_content"        style="@style/SettingsLibButtonStyle.Expressive.Filled.Large" />
+ 
+ </LinearLayout>
+diff --git a/packages/SettingsLib/ButtonPreference/res/layout/settingslib_expressive_button_outline.xml b/packages/SettingsLib/ButtonPreference/res/layout/settingslib_expressive_button_outline.xml
+index a773af567b55..df656ede6ed4 100644
+--- a/packages/SettingsLib/ButtonPreference/res/layout/settingslib_expressive_button_outline.xml
++++ b/packages/SettingsLib/ButtonPreference/res/layout/settingslib_expressive_button_outline.xml
+@@ -23,6 +23,6 @@
+ 
+     <com.google.android.material.button.MaterialButton
+         android:id="@+id/settingslib_button"
+-        style="@style/SettingsLibButtonStyle.Expressive.Outline" />
++        android:layout_width="wrap_content"        android:layout_height="wrap_content"        style="@style/SettingsLibButtonStyle.Expressive.Outline" />
+ 
+ </LinearLayout>
+diff --git a/packages/SettingsLib/ButtonPreference/res/layout/settingslib_expressive_button_outline_extra.xml b/packages/SettingsLib/ButtonPreference/res/layout/settingslib_expressive_button_outline_extra.xml
+index ed1aaead17e7..00d387825842 100644
+--- a/packages/SettingsLib/ButtonPreference/res/layout/settingslib_expressive_button_outline_extra.xml
++++ b/packages/SettingsLib/ButtonPreference/res/layout/settingslib_expressive_button_outline_extra.xml
+@@ -23,6 +23,6 @@
+ 
+     <com.google.android.material.button.MaterialButton
+         android:id="@+id/settingslib_button"
+-        style="@style/SettingsLibButtonStyle.Expressive.Outline.Extra" />
++        android:layout_width="match_parent"        android:layout_height="wrap_content"        style="@style/SettingsLibButtonStyle.Expressive.Outline.Extra" />
+ 
+ </LinearLayout>
+diff --git a/packages/SettingsLib/ButtonPreference/res/layout/settingslib_expressive_button_outline_large.xml b/packages/SettingsLib/ButtonPreference/res/layout/settingslib_expressive_button_outline_large.xml
+index c9576149265e..4f86cf4d2d08 100644
+--- a/packages/SettingsLib/ButtonPreference/res/layout/settingslib_expressive_button_outline_large.xml
++++ b/packages/SettingsLib/ButtonPreference/res/layout/settingslib_expressive_button_outline_large.xml
+@@ -23,6 +23,6 @@
+ 
+     <com.google.android.material.button.MaterialButton
+         android:id="@+id/settingslib_button"
+-        style="@style/SettingsLibButtonStyle.Expressive.Outline.Large" />
++        android:layout_width="wrap_content"        android:layout_height="wrap_content"        style="@style/SettingsLibButtonStyle.Expressive.Outline.Large" />
+ 
+ </LinearLayout>
+diff --git a/packages/SettingsLib/ButtonPreference/res/layout/settingslib_expressive_button_tonal.xml b/packages/SettingsLib/ButtonPreference/res/layout/settingslib_expressive_button_tonal.xml
+index e050a4ef0133..4459ec1e7745 100644
+--- a/packages/SettingsLib/ButtonPreference/res/layout/settingslib_expressive_button_tonal.xml
++++ b/packages/SettingsLib/ButtonPreference/res/layout/settingslib_expressive_button_tonal.xml
+@@ -23,6 +23,6 @@
+ 
+     <com.google.android.material.button.MaterialButton
+         android:id="@+id/settingslib_button"
+-        style="@style/SettingsLibButtonStyle.Expressive.Tonal" />
++        android:layout_width="wrap_content"        android:layout_height="wrap_content"        style="@style/SettingsLibButtonStyle.Expressive.Tonal" />
+ 
+ </LinearLayout>
+diff --git a/packages/SettingsLib/ButtonPreference/res/layout/settingslib_expressive_button_tonal_extra.xml b/packages/SettingsLib/ButtonPreference/res/layout/settingslib_expressive_button_tonal_extra.xml
+index c21d9f014e33..67b426aba860 100644
+--- a/packages/SettingsLib/ButtonPreference/res/layout/settingslib_expressive_button_tonal_extra.xml
++++ b/packages/SettingsLib/ButtonPreference/res/layout/settingslib_expressive_button_tonal_extra.xml
+@@ -23,6 +23,6 @@
+ 
+     <com.google.android.material.button.MaterialButton
+         android:id="@+id/settingslib_button"
+-        style="@style/SettingsLibButtonStyle.Expressive.Tonal.Extra" />
++        android:layout_width="match_parent"        android:layout_height="wrap_content"        style="@style/SettingsLibButtonStyle.Expressive.Tonal.Extra" />
+ 
+ </LinearLayout>
+diff --git a/packages/SettingsLib/ButtonPreference/res/layout/settingslib_expressive_button_tonal_large.xml b/packages/SettingsLib/ButtonPreference/res/layout/settingslib_expressive_button_tonal_large.xml
+index 1bdfdcda4628..d9771d0f8356 100644
+--- a/packages/SettingsLib/ButtonPreference/res/layout/settingslib_expressive_button_tonal_large.xml
++++ b/packages/SettingsLib/ButtonPreference/res/layout/settingslib_expressive_button_tonal_large.xml
+@@ -23,6 +23,6 @@
+ 
+     <com.google.android.material.button.MaterialButton
+         android:id="@+id/settingslib_button"
+-        style="@style/SettingsLibButtonStyle.Expressive.Tonal.Large" />
++        android:layout_width="wrap_content"        android:layout_height="wrap_content"        style="@style/SettingsLibButtonStyle.Expressive.Tonal.Large" />
+ 
+ </LinearLayout>
+diff --git a/packages/SettingsLib/IntroPreference/res/layout-v36/settingslib_expressive_preference_intro.xml b/packages/SettingsLib/IntroPreference/res/layout-v36/settingslib_expressive_preference_intro.xml
+index 2aec1deecc62..37e691005beb 100644
+--- a/packages/SettingsLib/IntroPreference/res/layout-v36/settingslib_expressive_preference_intro.xml
++++ b/packages/SettingsLib/IntroPreference/res/layout-v36/settingslib_expressive_preference_intro.xml
+@@ -26,7 +26,7 @@
+ 
+     <LinearLayout
+         android:id="@+id/entity_header_content"
+-        style="@style/SettingsLibEntityHeaderContent">
++        android:layout_width="wrap_content"        android:layout_height="wrap_content"        style="@style/SettingsLibEntityHeaderContent">
+ 
+         <FrameLayout
+             android:id="@android:id/icon_frame"
+@@ -41,17 +41,17 @@
+                 android:id="@+id/icon_background"
+                 android:importantForAccessibility="no"
+                 android:src="@drawable/settingslib_expressive_header_icon_background"
+-                style="@style/SettingsLibEntityHeaderIconBackground"/>
++                android:layout_width="wrap_content"                android:layout_height="wrap_content"                style="@style/SettingsLibEntityHeaderIconBackground"/>
+ 
+             <ImageView
+                 android:id="@android:id/icon"
+                 android:importantForAccessibility="no"
+-                style="@style/SettingsLibEntityHeaderIcon"/>
++                android:layout_width="48dp"                android:layout_height="48dp"                style="@style/SettingsLibEntityHeaderIcon"/>
+         </FrameLayout>
+ 
+         <TextView
+             android:id="@android:id/title"
+-            style="@style/SettingsLibEntityHeaderTitle"/>
++            android:layout_width="wrap_content"            android:layout_height="wrap_content"            style="@style/SettingsLibEntityHeaderTitle"/>
+ 
+         <com.android.settingslib.widget.CollapsableTextView
+             android:id="@+id/collapsable_summary"
+diff --git a/packages/SettingsLib/IntroPreference/res/layout/settingslib_expressive_preference_intro.xml b/packages/SettingsLib/IntroPreference/res/layout/settingslib_expressive_preference_intro.xml
+index 744cda5de77e..b4b40ebeea52 100644
+--- a/packages/SettingsLib/IntroPreference/res/layout/settingslib_expressive_preference_intro.xml
++++ b/packages/SettingsLib/IntroPreference/res/layout/settingslib_expressive_preference_intro.xml
+@@ -25,16 +25,16 @@
+ 
+     <LinearLayout
+         android:id="@+id/entity_header_content"
+-        style="@style/SettingsLibEntityHeaderContent">
++        android:layout_width="wrap_content"        android:layout_height="wrap_content"        style="@style/SettingsLibEntityHeaderContent">
+ 
+         <ImageView
+             android:id="@android:id/icon"
+             android:importantForAccessibility="no"
+-            style="@style/SettingsLibEntityHeaderIcon"/>
++            android:layout_width="48dp"            android:layout_height="48dp"            style="@style/SettingsLibEntityHeaderIcon"/>
+ 
+         <TextView
+             android:id="@android:id/title"
+-            style="@style/SettingsLibEntityHeaderTitle"/>
++            android:layout_width="wrap_content"            android:layout_height="wrap_content"            style="@style/SettingsLibEntityHeaderTitle"/>
+ 
+         <com.android.settingslib.widget.CollapsableTextView
+             android:id="@+id/collapsable_summary"
+diff --git a/packages/SettingsLib/MainSwitchPreference/res/layout-v36/settingslib_expressive_main_switch_bar.xml b/packages/SettingsLib/MainSwitchPreference/res/layout-v36/settingslib_expressive_main_switch_bar.xml
+index 0d00fc318208..7067c7b0154d 100644
+--- a/packages/SettingsLib/MainSwitchPreference/res/layout-v36/settingslib_expressive_main_switch_bar.xml
++++ b/packages/SettingsLib/MainSwitchPreference/res/layout-v36/settingslib_expressive_main_switch_bar.xml
+@@ -67,7 +67,7 @@
+         <com.google.android.material.materialswitch.MaterialSwitch
+             android:theme="@style/Theme.Material3.DynamicColors.DayNight"
+             android:id="@android:id/switch_widget"
+-            style="@style/SettingslibMainSwitchStyle.Expressive" />
++            android:layout_width="wrap_content"            android:layout_height="wrap_content"            style="@style/SettingslibMainSwitchStyle.Expressive" />
+     </LinearLayout>
+ 
+ </LinearLayout>
+\ No newline at end of file
+diff --git a/packages/SettingsLib/SettingsTheme/res/layout-v36/settingslib_expressive_preference_category.xml b/packages/SettingsLib/SettingsTheme/res/layout-v36/settingslib_expressive_preference_category.xml
+index f9661cba6007..441cb8619ecd 100644
+--- a/packages/SettingsLib/SettingsTheme/res/layout-v36/settingslib_expressive_preference_category.xml
++++ b/packages/SettingsLib/SettingsTheme/res/layout-v36/settingslib_expressive_preference_category.xml
+@@ -25,15 +25,15 @@
+ 
+     <include layout="@layout/settingslib_expressive_preference_icon_frame"/>
+ 
+-    <RelativeLayout style="?expressivePreferenceCategoryRelativeLayoutStyle">
++    <RelativeLayout android:layout_width="0dp" android:layout_height="wrap_content" style="?expressivePreferenceCategoryRelativeLayoutStyle">
+ 
+         <TextView
+             android:id="@android:id/title"
+-            style="?expressivePreferenceCategoryTitleStyle"/>
++            android:layout_width="match_parent"            android:layout_height="wrap_content"            style="?expressivePreferenceCategoryTitleStyle"/>
+ 
+         <TextView
+             android:id="@android:id/summary"
+-            style="?expressivePreferenceCategorySummaryStyle"/>
++            android:layout_width="wrap_content"            android:layout_height="wrap_content"            style="?expressivePreferenceCategorySummaryStyle"/>
+ 
+     </RelativeLayout>
+ </LinearLayout>
+diff --git a/packages/SettingsLib/SettingsTheme/res/layout-v36/settingslib_expressive_preference_icon_frame.xml b/packages/SettingsLib/SettingsTheme/res/layout-v36/settingslib_expressive_preference_icon_frame.xml
+index 947f5e00eb88..1f7ff3ea2e6e 100644
+--- a/packages/SettingsLib/SettingsTheme/res/layout-v36/settingslib_expressive_preference_icon_frame.xml
++++ b/packages/SettingsLib/SettingsTheme/res/layout-v36/settingslib_expressive_preference_icon_frame.xml
+@@ -18,10 +18,12 @@
+ <LinearLayout
+     xmlns:android="http://schemas.android.com/apk/res/android"
+     android:id="@+id/icon_frame"
++    android:layout_width="wrap_content"
++    android:layout_height="wrap_content"
+     android:filterTouchesWhenObscured="false"
+     style="?expressivePreferenceIconFrameStyle">
+ 
+     <androidx.preference.internal.PreferenceImageView
+         android:id="@android:id/icon"
+-        style="?expressivePreferenceIconStyle" />
++        android:layout_width="@dimen/settingslib_expressive_space_medium3"        android:layout_height="@dimen/settingslib_expressive_space_medium3"        style="?expressivePreferenceIconStyle" />
+ </LinearLayout>
+diff --git a/packages/SettingsLib/SettingsTheme/res/layout-v36/settingslib_expressive_preference_switch.xml b/packages/SettingsLib/SettingsTheme/res/layout-v36/settingslib_expressive_preference_switch.xml
+index f017d99351d1..6140516e36c6 100644
+--- a/packages/SettingsLib/SettingsTheme/res/layout-v36/settingslib_expressive_preference_switch.xml
++++ b/packages/SettingsLib/SettingsTheme/res/layout-v36/settingslib_expressive_preference_switch.xml
+@@ -19,5 +19,7 @@
+     xmlns:android="http://schemas.android.com/apk/res/android"
+     android:theme="@style/Theme.Material3.DynamicColors.DayNight"
+     android:id="@+id/switchWidget"
++    android:layout_width="wrap_content"
++    android:layout_height="wrap_content"
+     android:filterTouchesWhenObscured="false"
+     style="?expressiveSwitchStyle"/>
+\ No newline at end of file
+diff --git a/packages/SettingsLib/SettingsTheme/res/layout-v36/settingslib_expressive_two_target_divider.xml b/packages/SettingsLib/SettingsTheme/res/layout-v36/settingslib_expressive_two_target_divider.xml
+index e96836e88ca4..8058f1524620 100644
+--- a/packages/SettingsLib/SettingsTheme/res/layout-v36/settingslib_expressive_two_target_divider.xml
++++ b/packages/SettingsLib/SettingsTheme/res/layout-v36/settingslib_expressive_two_target_divider.xml
+@@ -18,10 +18,12 @@
+ <LinearLayout
+     xmlns:android="http://schemas.android.com/apk/res/android"
+     android:id="@+id/two_target_divider"
++    android:layout_width="wrap_content"
++    android:layout_height="match_parent"
+     android:filterTouchesWhenObscured="false"
+     style="?expressiveTwoTargetDividerStyle">
+ 
+-    <ImageView style="?expressiveTwoTargetDividerImageViewStyle" />
++    <ImageView android:layout_width="wrap_content" android:layout_height="wrap_content" style="?expressiveTwoTargetDividerImageViewStyle" />
+ 
+-    <View style="?expressiveTwoTargetDividerViewStyle" />
++    <View android:layout_width="1dp" android:layout_height="40dp" style="?expressiveTwoTargetDividerViewStyle" />
+ </LinearLayout>
+diff --git a/packages/SettingsLib/SettingsTheme/res/layout/settingslib_expressive_preference_text_frame.xml b/packages/SettingsLib/SettingsTheme/res/layout/settingslib_expressive_preference_text_frame.xml
+index a987f69f6ad8..df28886c45af 100644
+--- a/packages/SettingsLib/SettingsTheme/res/layout/settingslib_expressive_preference_text_frame.xml
++++ b/packages/SettingsLib/SettingsTheme/res/layout/settingslib_expressive_preference_text_frame.xml
+@@ -17,14 +17,16 @@
+ 
+ <RelativeLayout
+     xmlns:android="http://schemas.android.com/apk/res/android"
++    android:layout_width="@dimen/settingslib_expressive_space_none"
++    android:layout_height="wrap_content"
+     android:filterTouchesWhenObscured="false"
+     style="?expressivePreferenceTextFrameStyle">
+ 
+     <TextView
+         android:id="@android:id/title"
+-        style="?expressivePreferenceTextFrameTitleStyle" />
++        android:layout_width="wrap_content"        android:layout_height="wrap_content"        style="?expressivePreferenceTextFrameTitleStyle" />
+ 
+     <TextView
+         android:id="@android:id/summary"
+-        style="?expressivePreferenceTextFrameSummaryStyle" />
++        android:layout_width="wrap_content"        android:layout_height="wrap_content"        style="?expressivePreferenceTextFrameSummaryStyle" />
+ </RelativeLayout>
+diff --git a/packages/SettingsLib/StatusBannerPreference/res/layout-land/settingslib_expressive_preference_statusbanner.xml b/packages/SettingsLib/StatusBannerPreference/res/layout-land/settingslib_expressive_preference_statusbanner.xml
+index 2171e037c316..6774712b87ac 100644
+--- a/packages/SettingsLib/StatusBannerPreference/res/layout-land/settingslib_expressive_preference_statusbanner.xml
++++ b/packages/SettingsLib/StatusBannerPreference/res/layout-land/settingslib_expressive_preference_statusbanner.xml
+@@ -21,7 +21,7 @@
+     android:layout_height="wrap_content">
+ 
+     <com.google.android.material.card.MaterialCardView
+-        style="@style/SettingsLibStatusBannerCardStyle">
++        android:layout_width="match_parent"        android:layout_height="wrap_content"        style="@style/SettingsLibStatusBannerCardStyle">
+ 
+         <LinearLayout
+             android:id="@+id/banner_container"
+diff --git a/packages/SettingsLib/StatusBannerPreference/res/layout/settingslib_expressive_preference_statusbanner.xml b/packages/SettingsLib/StatusBannerPreference/res/layout/settingslib_expressive_preference_statusbanner.xml
+index dc57bbacae36..595eb92199ce 100644
+--- a/packages/SettingsLib/StatusBannerPreference/res/layout/settingslib_expressive_preference_statusbanner.xml
++++ b/packages/SettingsLib/StatusBannerPreference/res/layout/settingslib_expressive_preference_statusbanner.xml
+@@ -21,7 +21,7 @@
+     android:layout_height="wrap_content">
+ 
+     <com.google.android.material.card.MaterialCardView
+-        style="@style/SettingsLibStatusBannerCardStyle">
++        android:layout_width="match_parent"        android:layout_height="wrap_content"        style="@style/SettingsLibStatusBannerCardStyle">
+ 
+         <LinearLayout
+             android:id="@+id/banner_container"
+@@ -112,7 +112,7 @@
+             <com.google.android.material.button.MaterialButton
+                 android:id="@+id/status_banner_button"
+                 android:layout_marginTop="@dimen/settingslib_expressive_space_small1"
+-                style="@style/SettingsLibButtonStyle.Expressive.Filled.Extra"/>
++                android:layout_width="match_parent"                android:layout_height="wrap_content"                style="@style/SettingsLibButtonStyle.Expressive.Filled.Extra"/>
+ 
+         </LinearLayout>
+     </com.google.android.material.card.MaterialCardView>
+diff --git a/packages/SettingsLib/TwoTargetPreference/res/layout-v36/settingslib_expressive_preference_two_target.xml b/packages/SettingsLib/TwoTargetPreference/res/layout-v36/settingslib_expressive_preference_two_target.xml
+index 00ec393d7893..4d515bb28e79 100644
+--- a/packages/SettingsLib/TwoTargetPreference/res/layout-v36/settingslib_expressive_preference_two_target.xml
++++ b/packages/SettingsLib/TwoTargetPreference/res/layout-v36/settingslib_expressive_preference_two_target.xml
+@@ -37,7 +37,7 @@
+ 
+         <LinearLayout
+             android:id="@android:id/widget_frame"
+-            style="?expressiveTwoTargetPreferenceWidgetFrameStyle" />
++            android:layout_width="wrap_content"            android:layout_height="match_parent"            style="?expressiveTwoTargetPreferenceWidgetFrameStyle" />
+ 
+     </LinearLayout>
+ 
+diff --git a/services/core/java/com/android/server/security/advancedprotection/AdvancedProtectionConfigLoader.java b/services/core/java/com/android/server/security/advancedprotection/AdvancedProtectionConfigLoader.java
+index d2eb8e8fb5a3..56ca250825e2 100644
+--- a/services/core/java/com/android/server/security/advancedprotection/AdvancedProtectionConfigLoader.java
++++ b/services/core/java/com/android/server/security/advancedprotection/AdvancedProtectionConfigLoader.java
+@@ -131,7 +131,7 @@ public class AdvancedProtectionConfigLoader {
+         }
+         Boolean featureFlagValue = AconfigFlags.getInstance().getFlagValue(featureFlag);
+         if (featureFlagValue == null) {
+-            throw new IllegalArgumentException("Invalid feature flag: " + featureFlag);
++            { android.util.Slog.w("AdvancedProtectionConfig", "Skipping unavailable feature flag"); return false; }
+         }
+         return negated ? !featureFlagValue : featureFlagValue;
+     }
