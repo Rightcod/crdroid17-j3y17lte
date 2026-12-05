@@ -384,10 +384,14 @@ build_rom() {
     fi
 
     # Heartbeat avoids CircleCI 10m silence kills and records disk headroom over time.
+    mkdir -p "${ARTIFACTS_DIR}"
+    df -h "${WORKDIR}" > "${ARTIFACTS_DIR}/disk-history.log" 2>/dev/null || true
     (
         while true; do
             sleep 600
-            echo "[heartbeat $(date -u +%H:%M:%SZ)] $(df -h "${WORKDIR}" | awk 'NR==2{printf "used=%s avail=%s (%s)", $3, $4, $5}')"
+            line="[heartbeat $(date -u +%H:%M:%SZ)] $(df -h "${WORKDIR}" | awk 'NR==2{printf "used=%s avail=%s (%s)", $3, $4, $5}') $(free -m | awk '/Mem:/{printf "mem_used=%sM swap=", $3} /Swap:/{printf "%sM", $3}')"
+            echo "${line}"
+            echo "${line}" >> "${ARTIFACTS_DIR}/disk-history.log" 2>/dev/null || true
         done
     ) &
     HB_PID=$!
@@ -441,7 +445,16 @@ collect_logs() {
     } > "${ARTIFACTS_DIR}/build-diagnostics.txt"
 
     if [ -f "${WORKDIR}/out/error.log" ]; then
-        tail -n 300 "${WORKDIR}/out/error.log" > "${ARTIFACTS_DIR}/error-tail.log" || true
+        tail -n 400 "${WORKDIR}/out/error.log" > "${ARTIFACTS_DIR}/error-tail.log" || true
+    fi
+    if [ -f "${WORKDIR}/out/soong/siso_output" ]; then
+        tail -n 300 "${WORKDIR}/out/soong/siso_output" > "${ARTIFACTS_DIR}/siso-output-tail.log" || true
+    fi
+    if [ -f "${WORKDIR}/out/soong/siso.INFO" ]; then
+        tail -n 300 "${WORKDIR}/out/soong/siso.INFO" > "${ARTIFACTS_DIR}/siso-info-tail.log" || true
+    fi
+    if [ -f "${WORKDIR}/out/soong/siso_failed_commands.sh" ]; then
+        cp -f "${WORKDIR}/out/soong/siso_failed_commands.sh" "${ARTIFACTS_DIR}/siso_failed_commands.sh" || true
     fi
 }
 
