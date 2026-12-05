@@ -1,0 +1,89 @@
+name: Build crDroid 17 (SM-J330F / j3y17lte)
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      build_variant:
+        description: "Build variant"
+        type: choice
+        options:
+          - userdebug
+          - user
+        default: userdebug
+      build_jobs:
+        description: "Parallel compile jobs (-j)"
+        type: string
+        default: "4"
+      clean_debug_symbols:
+        description: "Disable clang debug symbols to save RAM/disk"
+        type: boolean
+        default: true
+
+concurrency:
+  group: crdroid17-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-crdroid17:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      BUILD_VARIANT: ${{ github.event.inputs.build_variant || 'userdebug' }}
+      BUILD_JOBS: ${{ github.event.inputs.build_jobs || '4' }}
+      CLEAN_DEBUG_SYMBOLS: ${{ github.event.inputs.clean_debug_symbols || 'true' }}
+      ARTIFACTS_DIR: ${{ runner.temp }}/artifacts
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select optimal build volume
+        run: |
+          df -h / /mnt
+          root_dev="$(stat -c '%d' /)"
+          mnt_dev="$(stat -c '%d' /mnt 2>/dev/null || echo "${root_dev}")"
+          if [ "${root_dev}" != "${mnt_dev}" ]; then
+            mnt_total="$(df -BG --output=size /mnt | awk 'NR==2{gsub(/[^0-9]/,"",$1); print $1+0}')"
+            root_total="$(df -BG --output=size / | awk 'NR==2{gsub(/[^0-9]/,"",$1); print $1+0}')"
+            if [ "${mnt_total}" -ge "${root_total}" ]; then
+              sudo mkdir -p /mnt/crdroid-17.0
+              sudo chown -R "$(id -u):$(id -g)" /mnt/crdroid-17.0
+              echo "WORKDIR=/mnt/crdroid-17.0" >> "${GITHUB_ENV}"
+              echo "SWAP_FILE=/swapfile" >> "${GITHUB_ENV}"
+              exit 0
+            fi
+          fi
+          echo "WORKDIR=${{ runner.temp }}/crdroid-17.0" >> "${GITHUB_ENV}"
+          echo "SWAP_FILE=/swapfile" >> "${GITHUB_ENV}"
+
+      - name: Prepare VM, reclaim disk bloat, configure zram/swap, install deps
+        run: |
+          chmod +x .circleci/build_crdroid17.sh patches/apply_patches.sh sync_and_build.sh
+          .circleci/build_crdroid17.sh prep
+
+      - name: Shallow sync crDroid 17.0, apply 3.18 patches, extract blobs, prune .repo
+        run: .circleci/build_crdroid17.sh sync
+
+      - name: Build crDroid 17 (lineage_j3y17lte) and stage ZIP
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: .circleci/build_crdroid17.sh build
+
+      - name: Collect diagnostics and build logs
+        if: always()
+        run: .circleci/build_crdroid17.sh collect
+
+      - name: Upload build artifacts and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: j3y17lte-crdroid17-run-${{ github.run_number }}
+          path: ${{ env.ARTIFACTS_DIR }}
+          if-no-files-found: warn
+          retention-days: 7

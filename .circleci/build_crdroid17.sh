@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# CircleCI Free / Open Source (large.gen2: 4 vCPU, 16 GiB RAM, 150 GB SSD, 5h limit)
+# CI builder (GitHub Actions ubuntu-24.04 6h limit, or CircleCI; 4 vCPU, 16 GiB RAM)
 # Orchestrates clean crDroid 17 (Android 17) build for SM-J330F (j3y17lte).
 
 META_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -14,7 +14,7 @@ CLEAN_DEBUG_SYMBOLS="${CLEAN_DEBUG_SYMBOLS:-true}"
 
 show_disk() {
     echo "=== Disk usage ($1) ==="
-    df -h / "${WORKDIR}" 2>/dev/null || df -h /
+    df -h / /mnt "${WORKDIR}" 2>/dev/null || df -h /
 }
 
 prep() {
@@ -33,10 +33,14 @@ prep() {
         /var/lib/containerd/* \
         /var/lib/snapd/cache/* \
         /usr/share/dotnet \
+        /usr/share/swift \
         /usr/local/lib/android \
+        /usr/local/.ghcup \
+        /usr/local/share/chromium \
         /opt/android* \
         /opt/ghc \
         /opt/hostedtoolcache \
+        /opt/pipx* \
         /usr/lib/google-cloud-sdk \
         /usr/local/aws-cli \
         /usr/local/aws-sam-cli \
@@ -59,7 +63,7 @@ prep() {
         /root/.cache/* || true
 
     sudo swapoff -a 2>/dev/null || true
-    sudo rm -f /swapfile /swap.img 2>/dev/null || true
+    sudo rm -f /swapfile /swap.img /mnt/swapfile 2>/dev/null || true
 
     if command -v snap >/dev/null 2>&1; then
         for s in $(snap list 2>/dev/null | awk 'NR>1 && $1 != "snapd" {print $1}'); do
@@ -71,26 +75,51 @@ prep() {
     sudo apt-get autoremove -y --purge 2>/dev/null || true
     sudo journalctl --vacuum-time=1m 2>/dev/null || true
 
-    echo "[*] Configuring 12G zram (p=100) + 8G SSD backup swapfile (p=10)..."
+    mkdir -p "${WORKDIR}"
+    local swap_file="${SWAP_FILE:-/swapfile}"
+    local swap_dir swap_dev work_dev avail_gb swap_gb=0
+    swap_dir="$(dirname "${swap_file}")"
+    swap_dev="$(stat -c '%d' "${swap_dir}" 2>/dev/null || echo 1)"
+    work_dev="$(stat -c '%d' "${WORKDIR}" 2>/dev/null || echo "${swap_dev}")"
+    avail_gb="$(df -BG --output=avail "${swap_dir}" 2>/dev/null | awk 'NR==2{gsub(/[^0-9]/,"",$1); print $1+0}' || echo 0)"
+    if [ "${swap_dev}" != "${work_dev}" ]; then
+        if [ "${avail_gb}" -ge 30 ]; then
+            swap_gb=14
+        elif [ "${avail_gb}" -ge 20 ]; then
+            swap_gb=8
+        fi
+    else
+        if [ "${avail_gb}" -ge 125 ]; then
+            swap_gb=14
+        elif [ "${avail_gb}" -ge 105 ]; then
+            swap_gb=10
+        elif [ "${avail_gb}" -ge 90 ]; then
+            swap_gb=6
+        fi
+    fi
+
+    echo "[*] Configuring 14G zram (p=100) + ${swap_gb}G SSD backup swap at ${swap_file} (avail=${avail_gb}G, p=10)..."
     if sudo modprobe zram num_devices=1 2>/dev/null; then
-        ZDEV="$(sudo zramctl --find --size 12G --algorithm zstd 2>/dev/null \
-            || sudo zramctl --find --size 12G --algorithm lz4 2>/dev/null \
-            || sudo zramctl --find --size 12G 2>/dev/null || true)"
+        ZDEV="$(sudo zramctl --find --size 14G --algorithm zstd 2>/dev/null \
+            || sudo zramctl --find --size 14G --algorithm lz4 2>/dev/null \
+            || sudo zramctl --find --size 14G 2>/dev/null || true)"
         if [ -n "${ZDEV}" ]; then
             sudo mkswap "${ZDEV}" >/dev/null 2>&1 && sudo swapon -p 100 "${ZDEV}" 2>/dev/null || true
         fi
     fi
-    for method in fallocate dd; do
-        if [ "${method}" = "fallocate" ]; then
-            sudo fallocate -l 8G /swapfile 2>/dev/null || continue
-        else
-            sudo dd if=/dev/zero of=/swapfile bs=1M count=8192 status=none 2>/dev/null || break
-        fi
-        if sudo chmod 600 /swapfile && sudo mkswap /swapfile >/dev/null 2>&1 && sudo swapon -p 10 /swapfile 2>/dev/null; then
-            break
-        fi
-        sudo rm -f /swapfile
-    done
+    if [ "${swap_gb}" -gt 0 ]; then
+        for method in fallocate dd; do
+            if [ "${method}" = "fallocate" ]; then
+                sudo fallocate -l "${swap_gb}G" "${swap_file}" 2>/dev/null || continue
+            else
+                sudo dd if=/dev/zero of="${swap_file}" bs=1M count="$((swap_gb * 1024))" status=none 2>/dev/null || break
+            fi
+            if sudo chmod 600 "${swap_file}" && sudo mkswap "${swap_file}" >/dev/null 2>&1 && sudo swapon -p 10 "${swap_file}" 2>/dev/null; then
+                break
+            fi
+            sudo rm -f "${swap_file}"
+        done
+    fi
     sudo sysctl -w vm.swappiness=100 vm.page-cluster=0 >/dev/null 2>&1 || true
     swapon --show || true
     free -h
@@ -344,31 +373,34 @@ sync_tree() {
 
 upload_github_release() {
     local files=("$@")
-    local tag="crdroid17-ci-${CIRCLE_BUILD_NUM:-manual}"
-    local repo="${CIRCLE_PROJECT_USERNAME}/${CIRCLE_PROJECT_REPONAME}"
+    local build_num="${GITHUB_RUN_NUMBER:-${CIRCLE_BUILD_NUM:-manual}}"
+    local tag="crdroid17-ci-${build_num}"
+    local repo="${GITHUB_REPOSITORY:-${CIRCLE_PROJECT_USERNAME:-}/${CIRCLE_PROJECT_REPONAME:-}}"
+    local sha="${GITHUB_SHA:-${CIRCLE_SHA1:-HEAD}}"
+    local token="${GH_RELEASE_TOKEN:-${GITHUB_TOKEN:-}}"
 
-    if [ -z "${GH_RELEASE_TOKEN:-}" ] || [ "${#files[@]}" -eq 0 ]; then
+    if [ -z "${token}" ] || [ -z "${repo}" ] || [ "${repo}" = "/" ] || [ "${#files[@]}" -eq 0 ]; then
         return 0
     fi
 
     echo "[*] Creating/updating GitHub Release ${tag} in ${repo}..."
     local resp release_id upload_url
-    resp="$(curl -sSL -H "Authorization: Bearer ${GH_RELEASE_TOKEN}" \
+    resp="$(curl -sSL -H "Authorization: Bearer ${token}" \
         -H "Accept: application/vnd.github+json" \
         "https://api.github.com/repos/${repo}/releases/tags/${tag}" || true)"
     release_id="$(python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("id",""))' <<<"${resp}" 2>/dev/null || true)"
 
     if [ -z "${release_id}" ]; then
         resp="$(curl -fsSL -X POST \
-            -H "Authorization: Bearer ${GH_RELEASE_TOKEN}" \
+            -H "Authorization: Bearer ${token}" \
             -H "Accept: application/vnd.github+json" \
-            -d "{\"tag_name\":\"${tag}\",\"name\":\"crDroid 17 SM-J330F CI #${CIRCLE_BUILD_NUM:-manual}\",\"body\":\"Automated CircleCI build from ${CIRCLE_SHA1:-HEAD}.\",\"prerelease\":true}" \
+            -d "{\"tag_name\":\"${tag}\",\"name\":\"crDroid 17 SM-J330F CI #${build_num}\",\"body\":\"Automated CI build from ${sha}.\",\"prerelease\":true}" \
             "https://api.github.com/repos/${repo}/releases")"
     fi
 
     upload_url="$(python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("upload_url","").split("{")[0])' <<<"${resp}" 2>/dev/null || true)"
     if [ -z "${upload_url}" ]; then
-        echo "[!] Could not resolve GitHub Release upload_url; keeping CircleCI artifacts only."
+        echo "[!] Could not resolve GitHub Release upload_url; keeping CI artifacts only."
         return 0
     fi
 
@@ -378,7 +410,7 @@ upload_github_release() {
         base="$(basename "${f}")"
         echo "[*] Uploading ${base} to GitHub Release..."
         curl -fsSL -X POST \
-            -H "Authorization: Bearer ${GH_RELEASE_TOKEN}" \
+            -H "Authorization: Bearer ${token}" \
             -H "Content-Type: application/octet-stream" \
             --data-binary "@${f}" \
             "${upload_url}?name=${base}" >/dev/null || echo "[!] Upload failed for ${base}"
@@ -393,12 +425,12 @@ build_rom() {
     rm -rf "${HOME}/.ccache"
     unset USE_CCACHE CCACHE_DIR CCACHE_EXEC CCACHE_MAXSIZE || true
     export SKIP_ABI_CHECKS=true
-    # Prefer C++ ninja over the Go siso daemon and disable incremental action
-    # caching so soong_build stays within 16 GiB RAM on single-pass CI builds.
+    # Prefer C++ ninja over the Go siso daemon and avoid a low GOMEMLIMIT
+    # soft cap that triggers continuous GC thrashing during Android 17 analysis.
     export SOONG_NINJA=ninja
     export SOONG_INCREMENTAL_ANALYSIS=false
-    export GOGC=40
-    export GOMEMLIMIT=10GiB
+    export GOGC=55
+    unset GOMEMLIMIT || true
     if [ "${CLEAN_DEBUG_SYMBOLS}" = "true" ]; then
         export CLANG_DEFAULT_DEBUG_LEVEL=debug_level_0
     fi
