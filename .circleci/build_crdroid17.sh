@@ -71,13 +71,28 @@ prep() {
     sudo apt-get autoremove -y --purge 2>/dev/null || true
     sudo journalctl --vacuum-time=1m 2>/dev/null || true
 
-    echo "[*] Enabling 8G zram in-RAM swap if supported (0 SSD bytes used)..."
+    echo "[*] Configuring 12G zram (p=100) + 8G SSD backup swapfile (p=10)..."
     if sudo modprobe zram num_devices=1 2>/dev/null; then
-        ZDEV="$(sudo zramctl --find --size 8G --algorithm lz4 2>/dev/null || sudo zramctl --find --size 8G 2>/dev/null || true)"
+        ZDEV="$(sudo zramctl --find --size 12G --algorithm zstd 2>/dev/null \
+            || sudo zramctl --find --size 12G --algorithm lz4 2>/dev/null \
+            || sudo zramctl --find --size 12G 2>/dev/null || true)"
         if [ -n "${ZDEV}" ]; then
             sudo mkswap "${ZDEV}" >/dev/null 2>&1 && sudo swapon -p 100 "${ZDEV}" 2>/dev/null || true
         fi
     fi
+    for method in fallocate dd; do
+        if [ "${method}" = "fallocate" ]; then
+            sudo fallocate -l 8G /swapfile 2>/dev/null || continue
+        else
+            sudo dd if=/dev/zero of=/swapfile bs=1M count=8192 status=none 2>/dev/null || break
+        fi
+        if sudo chmod 600 /swapfile && sudo mkswap /swapfile >/dev/null 2>&1 && sudo swapon -p 10 /swapfile 2>/dev/null; then
+            break
+        fi
+        sudo rm -f /swapfile
+    done
+    sudo sysctl -w vm.swappiness=100 vm.page-cluster=0 >/dev/null 2>&1 || true
+    swapon --show || true
     free -h
 
     echo "[*] Installing AOSP / LineageOS / extract-utils build dependencies..."
@@ -378,6 +393,12 @@ build_rom() {
     rm -rf "${HOME}/.ccache"
     unset USE_CCACHE CCACHE_DIR CCACHE_EXEC CCACHE_MAXSIZE || true
     export SKIP_ABI_CHECKS=true
+    # Prefer C++ ninja over the Go siso daemon and disable incremental action
+    # caching so soong_build stays within 16 GiB RAM on single-pass CI builds.
+    export SOONG_NINJA=ninja
+    export SOONG_INCREMENTAL_ANALYSIS=false
+    export GOGC=40
+    export GOMEMLIMIT=10GiB
     if [ "${CLEAN_DEBUG_SYMBOLS}" = "true" ]; then
         export CLANG_DEFAULT_DEBUG_LEVEL=debug_level_0
     fi

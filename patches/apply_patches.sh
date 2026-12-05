@@ -20,31 +20,41 @@ PAIRS=(
 )
 
 FAILED=()
+
+apply_patch_file() {
+  local repo="$1"
+  local pf="$2"
+  local name
+  name="$(basename "$pf")"
+
+  if [ ! -d "$ROOT/$repo/.git" ] && [ ! -f "$ROOT/$repo/.git" ]; then
+    echo "[MISS] $repo not synced in $ROOT"
+    FAILED+=("$repo (missing)")
+    return
+  fi
+  if git -C "$ROOT/$repo" apply -R --check "$pf" >/dev/null 2>&1; then
+    echo "[SKIP] $repo already patched ($name)"
+  elif git -C "$ROOT/$repo" apply "$pf" >/dev/null 2>&1; then
+    echo "[OK]   $repo ($name)"
+  elif git -C "$ROOT/$repo" apply --3way "$pf" >/dev/null 2>&1; then
+    echo "[OK3]  $repo (3-way merged $name)"
+  else
+    echo "[FAIL] $repo did not apply cleanly (review $pf)"
+    FAILED+=("$repo:$name")
+  fi
+}
+
 for item in "${PAIRS[@]}"; do
   repo="${item%%|*}"
   pf="$PDIR/${item##*|}"
   [ -s "$pf" ] || continue
-  if [ ! -d "$ROOT/$repo/.git" ] && [ ! -f "$ROOT/$repo/.git" ]; then
-    echo "[MISS] $repo not synced in $ROOT"
-    FAILED+=("$repo (missing)")
-    continue
-  fi
-  if git -C "$ROOT/$repo" apply -R --check "$pf" >/dev/null 2>&1; then
-    echo "[SKIP] $repo already patched"
-  elif git -C "$ROOT/$repo" apply "$pf" >/dev/null 2>&1; then
-    echo "[OK]   $repo"
-  elif git -C "$ROOT/$repo" apply --3way "$pf" >/dev/null 2>&1; then
-    echo "[OK3]  $repo (3-way merged)"
-  else
-    echo "[FAIL] $repo did not apply cleanly (review $pf)"
-    FAILED+=("$repo")
-  fi
+  apply_patch_file "$repo" "$pf"
 done
 
 if [ "$OPT" = "--with-lowram-host" ] && [ -d "$PDIR/optional" ]; then
   for p in "$PDIR"/optional/*.patch; do
-    [ -f "$p" ] || continue
-    git -C "$ROOT/build/blueprint" am "$p" || true
+    [ -s "$p" ] || continue
+    apply_patch_file "build/blueprint" "$p"
   done
 fi
 
