@@ -20,7 +20,7 @@ Ensure `WORKDIR` (defaults to `/mnt/storage/crdroid-17.0`) has sufficient free d
 Included: [.circleci/config.yml](.circleci/config.yml) + [.circleci/build_crdroid17.sh](.circleci/build_crdroid17.sh) configured for `ubuntu-2404:current` (`large.gen2`: 4 vCPU, 16 GiB RAM, 150 GB SSD, 5h limit — supported on CircleCI Free without a card).
 - Reclaims preinstalled VM caches/Docker bloat before sync.
 - Shallow syncs `crdroidandroid/android` `17.0`, applies Linux `3.18` patches, extracts SM-J330F + 64-bit Panfrost blobs, then deletes `.repo`, `.git`, and non-Linux prebuilt payloads.
-- Compiles with `USE_CCACHE=0`, `WITHOUT_CHECK_API=true`, and `CLANG_DEFAULT_DEBUG_LEVEL=debug_level_0` to fit inside `150 GB` and `< 5h`.
+- Compiles with `USE_CCACHE=0`, `SKIP_ABI_CHECKS=true`, and `CLANG_DEFAULT_DEBUG_LEVEL=debug_level_0` to fit inside `150 GB` and `< 5h`.
 - Uploads `crDroidAndroid-*.zip`, `.sha256sum`, `boot.img`, and `recovery.img` to CircleCI Artifacts (and optionally GitHub Releases if `GH_RELEASE_TOKEN` is set in CircleCI Project Settings -> Environment Variables).
 - Include `[skip ci]` in commit messages for documentation-only edits to avoid triggering a full ROM build.
 

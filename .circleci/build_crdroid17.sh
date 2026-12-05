@@ -377,7 +377,6 @@ build_rom() {
 
     rm -rf "${HOME}/.ccache"
     unset USE_CCACHE CCACHE_DIR CCACHE_EXEC CCACHE_MAXSIZE || true
-    export WITHOUT_CHECK_API=true
     export SKIP_ABI_CHECKS=true
     if [ "${CLEAN_DEBUG_SYMBOLS}" = "true" ]; then
         export CLANG_DEFAULT_DEBUG_LEVEL=debug_level_0
