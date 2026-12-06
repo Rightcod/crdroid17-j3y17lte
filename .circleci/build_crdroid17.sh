@@ -2,15 +2,19 @@
 set -euo pipefail
 
 # CI builder (GitHub Actions ubuntu-24.04 6h limit, or CircleCI; 4 vCPU, 16 GiB RAM)
-# Orchestrates clean crDroid 17 (Android 17) build for SM-J330F (j3y17lte).
+# Orchestrates clean arm64-only crDroid 17 (Android 16 / Lineage 24.0) build for SM-J330F (j3y17lte).
 
 META_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORKDIR="${WORKDIR:-${HOME}/crdroid-17.0}"
 ARTIFACTS_DIR="${ARTIFACTS_DIR:-${HOME}/artifacts}"
 BUILD_VARIANT="${BUILD_VARIANT:-userdebug}"
-BUILD_JOBS="${BUILD_JOBS:-4}"
+BUILD_JOBS="${BUILD_JOBS:-3}"
 SYNC_JOBS="${SYNC_JOBS:-6}"
 CLEAN_DEBUG_SYMBOLS="${CLEAN_DEBUG_SYMBOLS:-true}"
+
+ACTIVE_CLANG=""
+DEFAULT_CLANG=""
+ACTIVE_RUST=""
 
 show_disk() {
     echo "=== Disk usage ($1) ==="
@@ -23,28 +27,21 @@ prep() {
     free -h
     show_disk "initial"
 
-    echo "[*] Purging heavy preinstalled packages before stopping services / deleting dirs..."
+    echo "[*] Reclaiming preinstalled VM bloat safely..."
     while sudo fuser /var/lib/dpkg/lock-frontend /var/lib/apt/lists/lock /var/cache/apt/archives/lock >/dev/null 2>&1; do
         sleep 2
     done
-    if command -v snap >/dev/null 2>&1; then
-        for s in $(snap list 2>/dev/null | awk 'NR>1 && $1 != "snapd" {print $1}'); do
-            sudo snap remove --purge "$s" 2>/dev/null || true
-        done
-    fi
-    sudo dpkg --configure -a 2>/dev/null || true
+    sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l dpkg --configure -a 2>/dev/null || true
     for pkg in google-cloud-cli azure-cli google-chrome-stable firefox; do
-        if ! sudo apt-get purge -y "${pkg}" 2>/dev/null; then
+        if ! sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get purge -y "${pkg}" 2>/dev/null; then
             sudo rm -f "/var/lib/dpkg/info/${pkg}."* 2>/dev/null || true
             sudo dpkg --remove --force-remove-reinstreq "${pkg}" 2>/dev/null || true
         fi
     done
-    sudo apt-get autoremove -y --purge 2>/dev/null || true
+    sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get autoremove -y --purge 2>/dev/null || true
 
     echo "[*] Stopping heavy unused CI services..."
-    sudo systemctl stop docker docker.socket containerd snapd snapd.socket 2>/dev/null || true
-
-    echo "[*] Reclaiming preinstalled VM bloat from root SSD..."
+    sudo systemctl stop docker docker.socket containerd 2>/dev/null || true
     sudo docker system prune -af --volumes 2>/dev/null || true
     sudo rm -rf \
         /var/lib/docker/* \
@@ -92,25 +89,27 @@ prep() {
     avail_gb="$(df -BG --output=avail "${swap_dir}" 2>/dev/null | awk 'NR==2{gsub(/[^0-9]/,"",$1); print $1+0}' || echo 0)"
     if [ "${swap_dev}" != "${work_dev}" ]; then
         if [ "${avail_gb}" -ge 30 ]; then
-            swap_gb=14
+            swap_gb=12
         elif [ "${avail_gb}" -ge 20 ]; then
             swap_gb=8
         fi
     else
-        if [ "${avail_gb}" -ge 125 ]; then
-            swap_gb=14
-        elif [ "${avail_gb}" -ge 105 ]; then
+        if [ "${avail_gb}" -ge 105 ]; then
             swap_gb=10
-        elif [ "${avail_gb}" -ge 90 ]; then
+        elif [ "${avail_gb}" -ge 85 ]; then
+            swap_gb=8
+        elif [ "${avail_gb}" -ge 70 ]; then
             swap_gb=6
         fi
     fi
 
-    echo "[*] Configuring 14G zram (p=100) + ${swap_gb}G SSD backup swap at ${swap_file} (avail=${avail_gb}G, p=10)..."
+    # Keep zram compact (4G) so compressed pages never starve kernel/runner RAM,
+    # spilling cold compiler/Soong pages onto SSD swapfile.
+    echo "[*] Configuring 4G zram (p=100) + ${swap_gb}G SSD backup swap at ${swap_file} (avail=${avail_gb}G, p=10)..."
     if sudo modprobe zram num_devices=1 2>/dev/null; then
-        ZDEV="$(sudo zramctl --find --size 14G --algorithm zstd 2>/dev/null \
-            || sudo zramctl --find --size 14G --algorithm lz4 2>/dev/null \
-            || sudo zramctl --find --size 14G 2>/dev/null || true)"
+        ZDEV="$(sudo zramctl --find --size 4G --algorithm zstd 2>/dev/null \
+            || sudo zramctl --find --size 4G --algorithm lz4 2>/dev/null \
+            || sudo zramctl --find --size 4G 2>/dev/null || true)"
         if [ -n "${ZDEV}" ]; then
             sudo mkswap "${ZDEV}" >/dev/null 2>&1 && sudo swapon -p 100 "${ZDEV}" 2>/dev/null || true
         fi
@@ -128,43 +127,26 @@ prep() {
             sudo rm -f "${swap_file}"
         done
     fi
-    sudo sysctl -w vm.swappiness=100 vm.page-cluster=0 >/dev/null 2>&1 || true
+    sudo sysctl -w vm.swappiness=80 vm.page-cluster=0 >/dev/null 2>&1 || true
     swapon --show || true
     free -h
 
     echo "[*] Installing AOSP / LineageOS / extract-utils build dependencies..."
-    sudo apt-get update
+    sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get update
     NCURSES_PKGS=(libncurses-dev)
     if apt-cache show libncurses5 >/dev/null 2>&1; then
         NCURSES_PKGS+=(libncurses5 libncurses5-dev lib32ncurses5-dev)
     else
         NCURSES_PKGS+=(libncurses6)
     fi
-    sudo apt-get install -y --no-install-recommends \
+    sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get install -y --no-install-recommends \
         bc bison build-essential curl flex g++-multilib gcc-multilib \
         git git-lfs gnupg gperf imagemagick lib32readline-dev \
         lib32z1-dev libelf-dev liblz4-tool \
         libsdl1.2-dev libssl-dev libxml2 libxml2-utils lzop patchelf \
         pngcrush python-is-python3 python3 rsync schedtool squashfs-tools \
         unzip xsltproc zip zlib1g-dev "${NCURSES_PKGS[@]}"
-    sudo apt-get purge -y ccache 2>/dev/null || true
-    if ! ldconfig -p | grep -q 'libncurses\.so\.5'; then
-        echo "[*] Installing Ubuntu 22.04 libtinfo5/libncurses5 compatibility libs..."
-        TMP_DEB="$(mktemp -d)"
-        (
-            cd "${TMP_DEB}"
-            POOL_URL="http://security.ubuntu.com/ubuntu/pool/universe/n/ncurses"
-            IDX="$(curl -fsSL "${POOL_URL}/" || true)"
-            TINFO_DEB="$(grep -oE 'libtinfo5_[^"]+amd64\.deb' <<<"${IDX}" | tail -n1 || true)"
-            NCURSES_DEB="$(grep -oE 'libncurses5_[^"]+amd64\.deb' <<<"${IDX}" | tail -n1 || true)"
-            if [ -n "${TINFO_DEB}" ] && [ -n "${NCURSES_DEB}" ]; then
-                curl -fsSLO "${POOL_URL}/${TINFO_DEB}" && \
-                curl -fsSLO "${POOL_URL}/${NCURSES_DEB}" && \
-                sudo apt-get install -y --no-install-recommends "./${TINFO_DEB}" "./${NCURSES_DEB}"
-            fi
-        ) || true
-        rm -rf "${TMP_DEB}"
-    fi
+    sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get purge -y ccache 2>/dev/null || true
     sudo apt-get clean
     sudo rm -rf /var/lib/apt/lists/*
 
@@ -175,8 +157,6 @@ prep() {
     git lfs install || true
 
     show_disk "after-prep"
-    echo "=== Top OS dirs ==="
-    sudo du -xh --max-depth=2 / 2>/dev/null | sort -rh | head -n 20 || true
 }
 
 sync_batch() {
@@ -190,10 +170,43 @@ sync_batch() {
     fi
 }
 
+detect_active_toolchains() {
+    ACTIVE_CLANG="$(python3 "${WORKDIR}/vendor/lineage/tools/get_clang_version.py" 2>/dev/null || true)"
+    DEFAULT_CLANG="$(awk -F'"' '/ClangDefaultVersion[[:space:]]*=/{print $2; exit}' "${WORKDIR}/build/soong/cc/config/global.go" 2>/dev/null || true)"
+    ACTIVE_RUST="$(awk -F'"' '/RustDefaultVersion[[:space:]]*=/{print $2; exit}' "${WORKDIR}/build/soong/rust/config/global.go" 2>/dev/null || true)"
+    echo "[*] Active toolchains: clang=[${ACTIVE_CLANG} ${DEFAULT_CLANG}], rust=[${ACTIVE_RUST}]"
+}
+
+prune_unused_toolchains() {
+    if [ -n "${ACTIVE_CLANG}" ] || [ -n "${DEFAULT_CLANG}" ]; then
+        if [ -d "${WORKDIR}/prebuilts/clang/host/linux-x86" ]; then
+            for d in "${WORKDIR}/prebuilts/clang/host/linux-x86"/clang-*; do
+                [ -d "${d}" ] || continue
+                local b
+                b="$(basename "${d}")"
+                if [ "${b}" = "clang-stable" ] || [ "${b}" = "${ACTIVE_CLANG}" ] || [ "${b}" = "${DEFAULT_CLANG}" ]; then
+                    continue
+                fi
+                find "${d}" -type f -size +256k ! -name "Android.*" ! -name "*.bp" ! -name "*.mk" ! -name "*.json" \
+                    -exec truncate -s 0 {} + 2>/dev/null || true
+            done
+        fi
+    fi
+
+    if [ -n "${ACTIVE_RUST}" ] && [ -d "${WORKDIR}/prebuilts/rust/linux-x86" ]; then
+        for d in "${WORKDIR}/prebuilts/rust/linux-x86"/[0-9]*; do
+            [ -d "${d}" ] || continue
+            [ "$(basename "${d}")" = "${ACTIVE_RUST}" ] && continue
+            find "${d}" -type f -size +256k ! -name "Android.*" ! -name "*.bp" ! -name "*.mk" ! -name "*.json" \
+                -exec truncate -s 0 {} + 2>/dev/null || true
+        done
+    fi
+}
+
 prune_prebuilts_git_and_bloat() {
-    echo "[*] Pruning prebuilts .git/.repo packs + non-Linux binaries before syncing sources..."
+    echo "[*] Pruning prebuilts .git/.repo packs + unused toolchains/non-Linux payloads..."
     python3 - "${WORKDIR}" << 'PY'
-import os, shutil, sys
+import shutil, sys
 from pathlib import Path
 
 workdir = Path(sys.argv[1]).resolve()
@@ -201,7 +214,6 @@ prebuilts = workdir / "prebuilts"
 obj_root_dir = workdir / ".repo" / "project-objects"
 proj_root_dir = workdir / ".repo" / "projects"
 
-# Collect object dirs referenced by non-prebuilts projects (if any already exist)
 keep_objs = set()
 if proj_root_dir.is_dir():
     for git_dir in proj_root_dir.rglob("*.git"):
@@ -241,7 +253,6 @@ if prebuilts.is_dir():
                             targets.append(p.resolve())
 
             for obj_dir in targets:
-                # obj_dir is .../.repo/project-objects/<name>.git/objects
                 repo_obj_git = obj_dir.parent
                 if (
                     obj_dir not in keep_objs
@@ -262,6 +273,8 @@ if prebuilts.is_dir():
             pass
 print(f"[*] Removed {removed_dirs} prebuilt .repo/project-objects pack stores.")
 PY
+
+    prune_unused_toolchains
 
     while IFS= read -r -d '' dir; do
         find "${dir}" -type f -size +256k \
@@ -297,11 +310,19 @@ sync_tree() {
     cp -f "${META_DIR}/local_manifests/j3y17lte_crdroid17.xml" \
         "${WORKDIR}/.repo/local_manifests/j3y17lte_crdroid17.xml"
 
-    mapfile -t PREBUILT_PROJECTS < <(repo list -a -p | grep '^prebuilts/' || true)
-    mapfile -t SOURCE_PROJECTS < <(repo list -a -p | grep -v '^prebuilts/' || true)
+    # Sync build/soong + vendor/lineage first so unused clang/rust toolchains can be pruned immediately.
+    sync_batch "build-metadata" build/soong vendor/lineage
+    detect_active_toolchains
 
-    sync_batch "prebuilts" "${PREBUILT_PROJECTS[@]}"
-    show_disk "after-prebuilts-before-prune"
+    mapfile -t PREBUILT_HEAVY < <(repo list -a -p | grep -E '^prebuilts/(clang|rust)(/|$)' || true)
+    mapfile -t PREBUILT_OTHER < <(repo list -a -p | grep '^prebuilts/' | grep -vE '^prebuilts/(clang|rust)(/|$)' || true)
+    mapfile -t SOURCE_PROJECTS < <(repo list -a -p | grep -v '^prebuilts/' | grep -vE '^(build/soong|vendor/lineage)$' || true)
+
+    sync_batch "prebuilts-compilers" "${PREBUILT_HEAVY[@]}"
+    prune_prebuilts_git_and_bloat
+    show_disk "after-compilers-prune"
+
+    sync_batch "prebuilts-rest" "${PREBUILT_OTHER[@]}"
     prune_prebuilts_git_and_bloat
     show_disk "after-prebuilts-prune"
 
@@ -325,56 +346,29 @@ sync_tree() {
             "${WORKDIR}/prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9"
     fi
 
-    echo "[*] Extracting SM-J330F Pie + 64-bit Mesa/Panfrost vendor tree..."
+    echo "[*] Extracting SM-J330F configs + 64-bit Mesa/Panfrost vendor tree..."
     (
         cd "${WORKDIR}/device/samsung/j3y17lte"
         PYTHONPATH="${WORKDIR}/tools/extract-utils${PYTHONPATH:+:${PYTHONPATH}}" ./extract-j3y17lte-all.sh
     )
 
-    echo "[*] Pruning .repo, .git metadata, extract temp, and non-Linux prebuilt payloads..."
+    echo "[*] Pruning .repo, .git metadata, extract temp, and non-build media payloads..."
     rm -rf "${WORKDIR}/vendor/samsung/tmp"
     rm -rf "${WORKDIR}/.repo"
     find "${WORKDIR}" -maxdepth 6 -name ".git" -exec rm -rf {} + 2>/dev/null || true
 
-    # Keep directory/file names & build metadata intact (0-byte stubs) so Soong glob/srcs checks never fail.
-    local active_clang default_clang active_rust
-    active_clang="$(python3 "${WORKDIR}/vendor/lineage/tools/get_clang_version.py" 2>/dev/null || true)"
-    default_clang="$(awk -F'"' '/ClangDefaultVersion[[:space:]]*=/{print $2; exit}' "${WORKDIR}/build/soong/cc/config/global.go" 2>/dev/null || true)"
-    active_rust="$(awk -F'"' '/RustDefaultVersion[[:space:]]*=/{print $2; exit}' "${WORKDIR}/build/soong/rust/config/global.go" 2>/dev/null || true)"
-    echo "[*] Preserving host toolchains: clang=[${active_clang} ${default_clang}], rust=[${active_rust}]"
-
-    if [ -n "${active_clang}" ] || [ -n "${default_clang}" ]; then
-        if [ -d "${WORKDIR}/prebuilts/clang/host/linux-x86" ]; then
-            for d in "${WORKDIR}/prebuilts/clang/host/linux-x86"/clang-*; do
-                [ -d "${d}" ] || continue
-                local b
-                b="$(basename "${d}")"
-                if [ "${b}" = "clang-stable" ] || [ "${b}" = "${active_clang}" ] || [ "${b}" = "${default_clang}" ]; then
-                    continue
-                fi
-                find "${d}" -type f -size +256k ! -name "Android.*" ! -name "*.bp" ! -name "*.mk" ! -name "*.json" \
-                    -exec truncate -s 0 {} + 2>/dev/null || true
-            done
-        fi
-    fi
-
-    if [ -n "${active_rust}" ] && [ -d "${WORKDIR}/prebuilts/rust/linux-x86" ]; then
-        for d in "${WORKDIR}/prebuilts/rust/linux-x86"/[0-9]*; do
-            [ -d "${d}" ] || continue
-            [ "$(basename "${d}")" = "${active_rust}" ] && continue
-            find "${d}" -type f -size +256k ! -name "Android.*" ! -name "*.bp" ! -name "*.mk" ! -name "*.json" \
-                -exec truncate -s 0 {} + 2>/dev/null || true
-        done
-    fi
+    prune_unused_toolchains
 
     if [ -d "${WORKDIR}/device/google" ]; then
         find "${WORKDIR}/device/google" -type f -size +256k ! -name "Android.*" ! -name "*.bp" ! -name "*.mk" ! -name "*.json" \
             -exec truncate -s 0 {} + 2>/dev/null || true
     fi
-    if [ -d "${WORKDIR}/cts" ]; then
-        find "${WORKDIR}/cts" -type f -size +256k \( -name "*.mp4" -o -name "*.webm" -o -name "*.mkv" -o -name "*.avi" -o -name "*.yuv" \) \
+    for dir in "${WORKDIR}/cts" "${WORKDIR}/external/deqp"; do
+        [ -d "${dir}" ] || continue
+        find "${dir}" -type f -size +256k \
+            \( -name "*.mp4" -o -name "*.webm" -o -name "*.mkv" -o -name "*.avi" -o -name "*.yuv" \) \
             -exec truncate -s 0 {} + 2>/dev/null || true
-    fi
+    done
 
     show_disk "after-prune"
 }
@@ -402,7 +396,7 @@ upload_github_release() {
         resp="$(curl -fsSL -X POST \
             -H "Authorization: Bearer ${token}" \
             -H "Accept: application/vnd.github+json" \
-            -d "{\"tag_name\":\"${tag}\",\"name\":\"crDroid 17 SM-J330F CI #${build_num}\",\"body\":\"Automated CI build from ${sha}.\",\"prerelease\":true}" \
+            -d "{\"tag_name\":\"${tag}\",\"name\":\"crDroid 17 SM-J330F CI #${build_num}\",\"body\":\"Automated arm64-only CI build from ${sha}.\",\"prerelease\":true}" \
             "https://api.github.com/repos/${repo}/releases")"
     fi
 
@@ -433,23 +427,22 @@ build_rom() {
     rm -rf "${HOME}/.ccache"
     unset USE_CCACHE CCACHE_DIR CCACHE_EXEC CCACHE_MAXSIZE || true
     export SKIP_ABI_CHECKS=true
-    # Prefer C++ ninja over the Go siso daemon and avoid a low GOMEMLIMIT
-    # soft cap that triggers continuous GC thrashing during Android 17 analysis.
     export SOONG_NINJA=ninja
     export SOONG_INCREMENTAL_ANALYSIS=false
+    export NINJA_HIGHMEM_NUM_JOBS="${NINJA_HIGHMEM_NUM_JOBS:-1}"
     export GOGC=55
     unset GOMEMLIMIT || true
     if [ "${CLEAN_DEBUG_SYMBOLS}" = "true" ]; then
         export CLANG_DEFAULT_DEBUG_LEVEL=debug_level_0
     fi
 
-    # Heartbeat avoids CircleCI 10m silence kills and records disk headroom over time.
+    # 60s heartbeat records disk/RAM/swap headroom up to any failure or completion.
     mkdir -p "${ARTIFACTS_DIR}"
     df -h "${WORKDIR}" > "${ARTIFACTS_DIR}/disk-history.log" 2>/dev/null || true
     (
         while true; do
-            sleep 600
-            line="[heartbeat $(date -u +%H:%M:%SZ)] $(df -h "${WORKDIR}" | awk 'NR==2{printf "used=%s avail=%s (%s)", $3, $4, $5}') $(free -m | awk '/Mem:/{printf "mem_used=%sM swap=", $3} /Swap:/{printf "%sM", $3}')"
+            sleep 60
+            line="[heartbeat $(date -u +%H:%M:%SZ)] $(df -h "${WORKDIR}" | awk 'NR==2{printf "disk_used=%s avail=%s (%s)", $3, $4, $5}') $(free -m | awk '/Mem:/{printf "mem_used=%sM avail=%sM ", $3, $7} /Swap:/{printf "swap_used=%sM/%sM", $3, $2}')"
             echo "${line}"
             echo "${line}" >> "${ARTIFACTS_DIR}/disk-history.log" 2>/dev/null || true
         done
@@ -463,7 +456,7 @@ build_rom() {
     source build/envsetup.sh
     export USE_THINLTO_CACHE=false
     breakfast j3y17lte "${BUILD_VARIANT}"
-    echo "[*] Building lineage_j3y17lte-${BUILD_VARIANT} with -j${BUILD_JOBS} (CLANG_DEFAULT_DEBUG_LEVEL=${CLANG_DEFAULT_DEBUG_LEVEL:-default})..."
+    echo "[*] Building crdroid_j3y17lte-${BUILD_VARIANT} (arm64-only) with -j${BUILD_JOBS}, highmem=${NINJA_HIGHMEM_NUM_JOBS}..."
     mka bacon -j"${BUILD_JOBS}"
     set -u
 
@@ -472,7 +465,11 @@ build_rom() {
     local out_dir="${WORKDIR}/out/target/product/j3y17lte"
     local staged=()
     shopt -s nullglob
-    for z in "${out_dir}"/crDroidAndroid-*.zip; do
+    local zips=("${out_dir}"/crDroidAndroid-*.zip)
+    if [ "${#zips[@]}" -eq 0 ]; then
+        zips=("${out_dir}"/lineage_*.zip)
+    fi
+    for z in "${zips[@]}"; do
         cp -v "${z}" "${ARTIFACTS_DIR}/"
         sha256sum "${ARTIFACTS_DIR}/$(basename "${z}")" > "${ARTIFACTS_DIR}/$(basename "${z}").sha256sum"
         staged+=("${ARTIFACTS_DIR}/$(basename "${z}")" "${ARTIFACTS_DIR}/$(basename "${z}").sha256sum")
@@ -487,7 +484,7 @@ build_rom() {
     done
 
     if [ "${#staged[@]}" -eq 0 ]; then
-        echo "[-] Build finished without producing crDroidAndroid-*.zip in ${out_dir}" >&2
+        echo "[-] Build finished without producing ROM zip in ${out_dir}" >&2
         exit 1
     fi
 

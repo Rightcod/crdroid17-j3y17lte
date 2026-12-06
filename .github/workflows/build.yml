@@ -16,7 +16,7 @@ on:
       build_jobs:
         description: "Parallel compile jobs (-j)"
         type: string
-        default: "4"
+        default: "3"
       clean_debug_symbols:
         description: "Disable clang debug symbols to save RAM/disk"
         type: boolean
@@ -35,7 +35,7 @@ jobs:
     timeout-minutes: 360
     env:
       BUILD_VARIANT: ${{ inputs.build_variant || 'userdebug' }}
-      BUILD_JOBS: ${{ inputs.build_jobs || '4' }}
+      BUILD_JOBS: ${{ inputs.build_jobs || '3' }}
       CLEAN_DEBUG_SYMBOLS: ${{ inputs.clean_debug_symbols == false && 'false' || 'true' }}
 
     steps:
@@ -71,7 +71,7 @@ jobs:
       - name: Shallow sync crDroid 17.0, apply 3.18 patches, extract blobs, prune .repo
         run: .circleci/build_crdroid17.sh sync
 
-      - name: Build crDroid 17 (lineage_j3y17lte) and stage ZIP
+      - name: Build crDroid 17 (crdroid_j3y17lte arm64-only) and stage ZIP
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: .circleci/build_crdroid17.sh build
