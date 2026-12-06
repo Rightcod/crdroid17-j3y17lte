@@ -167,8 +167,8 @@ sync_batch() {
     [ "$#" -gt 0 ] || return 0
     echo "[*] Syncing ${desc} ($# projects, jobs=${SYNC_JOBS})..."
     if ! repo sync -c -j"${SYNC_JOBS}" --no-clone-bundle --no-tags --force-sync "$@"; then
-        echo "[!] ${desc} hit transient error, retrying with -j4..."
-        repo sync -c -j4 --no-clone-bundle --no-tags --force-sync "$@"
+        echo "[!] ${desc} hit transient error, retrying with -j3..."
+        repo sync -c -j3 --no-clone-bundle --no-tags --force-sync "$@"
     fi
 }
 
@@ -176,8 +176,9 @@ detect_active_toolchains() {
     ACTIVE_CLANG="$(ANDROID_BUILD_TOP="${WORKDIR}" python3 "${WORKDIR}/build/soong/scripts/get_clang_version.py" 2>/dev/null || true)"
     DEFAULT_CLANG="$(awk -F'"' '/ClangDefaultVersion[[:space:]]*=/{print $2; exit}' "${WORKDIR}/build/soong/cc/config/global.go" 2>/dev/null || true)"
     RS_CLANG="$(awk -F'"' '/"RSClangVersion",[[:space:]]*"/{print $4; exit}' "${WORKDIR}/build/soong/cc/config/global.go" 2>/dev/null || echo "clang-3289846")"
-    if [ -d "${WORKDIR}/build/release" ]; then
-        RELEASE_CLANGS="$(grep -rhoE 'clang-r[0-9a-zA-Z]+' "${WORKDIR}/build/release" 2>/dev/null | sort -u | tr '\n' ' ' || true)"
+    # Only scan current trunk/bp* release flag_values, never legacy ap* releases.
+    if [ -d "${WORKDIR}/build/release/flag_values" ]; then
+        RELEASE_CLANGS="$(find "${WORKDIR}/build/release/flag_values" -maxdepth 2 \( -path '*/trunk_staging/*' -o -path '*/bp*' \) -name 'RELEASE_BUILD_CLANG_VERSION*' -exec grep -hoE 'clang-r[0-9a-zA-Z]+' {} + 2>/dev/null | sort -u | tr '\n' ' ' || true)"
     fi
     ACTIVE_RUST="$(awk -F'"' '/RustDefaultVersion[[:space:]]*=/{print $2; exit}' "${WORKDIR}/build/soong/rust/config/global.go" 2>/dev/null || true)"
     echo "[*] Active toolchains: clang=[${ACTIVE_CLANG} ${DEFAULT_CLANG} rs=${RS_CLANG} rel=(${RELEASE_CLANGS})], rust=[${ACTIVE_RUST}]"
@@ -218,24 +219,57 @@ prune_unused_toolchains() {
     fi
 }
 
-prune_prebuilts_git_and_bloat() {
-    echo "[*] Pruning prebuilts .git/.repo packs + unused toolchains/non-Linux payloads..."
+prune_git_for_unpatched_repos() {
+    echo "[*] Pruning .git & .repo/project-objects for already-synced unpatched repos..."
     python3 - "${WORKDIR}" << 'PY'
-import shutil, sys
+import os, shutil, sys
 from pathlib import Path
 
 workdir = Path(sys.argv[1]).resolve()
-prebuilts = workdir / "prebuilts"
-obj_root_dir = workdir / ".repo" / "project-objects"
-proj_root_dir = workdir / ".repo" / "projects"
+keep_git_repos = {
+    "build/soong",
+    "build/blueprint",
+    "build/release",
+    "device/lineage/sepolicy",
+    "frameworks/base",
+    "frameworks/native",
+    "packages/apps/Settings",
+    "packages/modules/Connectivity",
+    "packages/modules/DnsResolver",
+    "packages/modules/UprobeStats",
+    "system/bpf",
+    "system/netd",
+    "vendor/lineage",
+}
 
-keep_objs = set()
-if proj_root_dir.is_dir():
-    for git_dir in proj_root_dir.rglob("*.git"):
+proj_root = workdir / ".repo" / "projects"
+obj_root = workdir / ".repo" / "project-objects"
+
+removed_work_git = 0
+if proj_root.is_dir():
+    for git_dir in list(proj_root.rglob("*.git")):
         if not git_dir.is_dir():
             continue
-        rel = git_dir.relative_to(proj_root_dir)
-        if rel.parts and rel.parts[0] == "prebuilts":
+        rel = str(git_dir.relative_to(proj_root))
+        if not rel.endswith(".git"):
+            continue
+        proj_rel = rel[:-4]
+        if proj_rel in keep_git_repos:
+            continue
+        wt_git = workdir / proj_rel / ".git"
+        if wt_git.is_symlink() or wt_git.is_file():
+            wt_git.unlink(missing_ok=True)
+            removed_work_git += 1
+        elif wt_git.is_dir():
+            shutil.rmtree(wt_git, ignore_errors=True)
+            removed_work_git += 1
+        shutil.rmtree(git_dir, ignore_errors=True)
+
+# Only keep object stores still referenced by remaining kept .repo/projects entries.
+keep_objs = set()
+if proj_root.is_dir():
+    for git_dir in proj_root.rglob("*.git"):
+        if not git_dir.is_dir():
             continue
         objs = git_dir / "objects"
         if objs.exists():
@@ -249,46 +283,20 @@ if proj_root_dir.is_dir():
                     if p.exists():
                         keep_objs.add(p.resolve())
 
-removed_dirs = 0
-if prebuilts.is_dir():
-    for git_entry in prebuilts.rglob(".git"):
-        try:
-            gitdir = git_entry.resolve()
-            targets = []
-            objs = gitdir / "objects"
-            if objs.is_symlink() and objs.exists():
-                targets.append(objs.resolve())
-            alt_file = objs / "info" / "alternates"
-            if alt_file.is_file():
-                for line in alt_file.read_text(errors="ignore").splitlines():
-                    raw = line.strip()
-                    if raw and not raw.startswith("#"):
-                        p = Path(raw) if Path(raw).is_absolute() else (alt_file.parent.parent / raw)
-                        if p.exists():
-                            targets.append(p.resolve())
+removed_obj_stores = 0
+if obj_root.is_dir():
+    for objs_dir in list(obj_root.rglob("objects")):
+        if objs_dir.is_dir() and objs_dir.parent.name.endswith(".git"):
+            if objs_dir.resolve() not in keep_objs:
+                shutil.rmtree(objs_dir.parent, ignore_errors=True)
+                removed_obj_stores += 1
 
-            for obj_dir in targets:
-                repo_obj_git = obj_dir.parent
-                if (
-                    obj_dir not in keep_objs
-                    and obj_root_dir in repo_obj_git.parents
-                    and "prebuilts" in str(repo_obj_git)
-                    and repo_obj_git.exists()
-                ):
-                    shutil.rmtree(repo_obj_git, ignore_errors=True)
-                    removed_dirs += 1
-
-            if proj_root_dir in gitdir.parents and gitdir.exists():
-                shutil.rmtree(gitdir, ignore_errors=True)
-            if git_entry.is_symlink() or git_entry.is_file():
-                git_entry.unlink(missing_ok=True)
-            elif git_entry.is_dir():
-                shutil.rmtree(git_entry, ignore_errors=True)
-        except Exception:
-            pass
-print(f"[*] Removed {removed_dirs} prebuilt .repo/project-objects pack stores.")
+print(f"[*] Pruned {removed_work_git} repo .git links and {removed_obj_stores} .repo/project-objects stores.")
 PY
+}
 
+prune_prebuilts_bloat() {
+    prune_git_for_unpatched_repos
     prune_unused_toolchains
 
     while IFS= read -r -d '' dir; do
@@ -309,6 +317,19 @@ PY
     done
 }
 
+prune_heavy_media_payloads() {
+    if [ -d "${WORKDIR}/device/google" ]; then
+        find "${WORKDIR}/device/google" -type f -size +256k ! -name "Android.*" ! -name "*.bp" ! -name "*.mk" ! -name "*.json" \
+            -exec truncate -s 0 {} + 2>/dev/null || true
+    fi
+    for dir in "${WORKDIR}/cts" "${WORKDIR}/external/deqp"; do
+        [ -d "${dir}" ] || continue
+        find "${dir}" -type f -size +256k \
+            \( -name "*.mp4" -o -name "*.webm" -o -name "*.mkv" -o -name "*.avi" -o -name "*.yuv" \) \
+            -exec truncate -s 0 {} + 2>/dev/null || true
+    done
+}
+
 sync_tree() {
     export PATH="${HOME}/bin:${PATH}"
     mkdir -p "${WORKDIR}" "${ARTIFACTS_DIR}"
@@ -325,7 +346,7 @@ sync_tree() {
     cp -f "${META_DIR}/local_manifests/j3y17lte_crdroid17.xml" \
         "${WORKDIR}/.repo/local_manifests/j3y17lte_crdroid17.xml"
 
-    # Sync build/soong + build/release + vendor/lineage first so active clang/rust toolchains are detected accurately.
+    # Sync build metadata first so active clang/rust toolchains are detected accurately.
     local meta_repos=()
     for p in build/soong build/release vendor/lineage; do
         if repo list -a -p | grep -qx "${p}"; then
@@ -337,18 +358,32 @@ sync_tree() {
 
     mapfile -t PREBUILT_HEAVY < <(repo list -a -p | grep -E '^prebuilts/(clang|rust)(/|$)' || true)
     mapfile -t PREBUILT_OTHER < <(repo list -a -p | grep '^prebuilts/' | grep -vE '^prebuilts/(clang|rust)(/|$)' || true)
-    mapfile -t SOURCE_PROJECTS < <(repo list -a -p | grep -v '^prebuilts/' | grep -vE '^(build/soong|build/release|vendor/lineage)$' || true)
+    mapfile -t SRC_CTS_EXT_DEV < <(repo list -a -p | grep -E '^(cts|external|device)(/|$)' || true)
+    mapfile -t SRC_FW_SYS_ART < <(repo list -a -p | grep -E '^(frameworks|system|art|bionic|bootable|build|dalvik|libcore|libnativehelper)(/|$)' | grep -vE '^(build/soong|build/release)$' || true)
+    mapfile -t SRC_REST < <(repo list -a -p | grep -vE '^(prebuilts|cts|external|device|frameworks|system|art|bionic|bootable|build|dalvik|libcore|libnativehelper|vendor/lineage)(/|$)' || true)
 
     sync_batch "prebuilts-compilers" "${PREBUILT_HEAVY[@]}"
-    prune_prebuilts_git_and_bloat
+    prune_prebuilts_bloat
     show_disk "after-compilers-prune"
 
     sync_batch "prebuilts-rest" "${PREBUILT_OTHER[@]}"
-    prune_prebuilts_git_and_bloat
+    prune_prebuilts_bloat
     show_disk "after-prebuilts-prune"
 
-    sync_batch "source-tree" "${SOURCE_PROJECTS[@]}"
-    show_disk "after-full-sync-before-prune"
+    # Sync 1,188 source repos in 3 batches and purge non-patched .repo/project-objects after each batch
+    # so disk usage stays ~30 GiB lower during sync.
+    sync_batch "src-cts-external-device" "${SRC_CTS_EXT_DEV[@]}"
+    prune_git_for_unpatched_repos
+    prune_heavy_media_payloads
+    show_disk "after-src-batch1-prune"
+
+    sync_batch "src-fw-system-art" "${SRC_FW_SYS_ART[@]}"
+    prune_git_for_unpatched_repos
+    show_disk "after-src-batch2-prune"
+
+    sync_batch "src-packages-hw-rest" "${SRC_REST[@]}"
+    prune_git_for_unpatched_repos
+    show_disk "after-full-sync-before-patches"
 
     echo "[*] Applying Android 17 / Linux 3.18 compatibility patches (with Blueprint 16GB RAM limit)..."
     "${META_DIR}/patches/apply_patches.sh" "${WORKDIR}" --with-lowram-host
@@ -373,24 +408,14 @@ sync_tree() {
         PYTHONPATH="${WORKDIR}/tools/extract-utils${PYTHONPATH:+:${PYTHONPATH}}" ./extract-j3y17lte-all.sh
     )
 
-    echo "[*] Pruning .repo, .git metadata, extract temp, and non-build media payloads..."
+    echo "[*] Pruning remaining .repo, .git metadata, extract temp, and non-build media payloads..."
     rm -rf "${WORKDIR}/vendor/samsung/tmp"
     rm -rf "${WORKDIR}/.repo"
     find "${WORKDIR}" -maxdepth 6 -name ".git" -exec rm -rf {} + 2>/dev/null || true
 
     detect_active_toolchains
     prune_unused_toolchains
-
-    if [ -d "${WORKDIR}/device/google" ]; then
-        find "${WORKDIR}/device/google" -type f -size +256k ! -name "Android.*" ! -name "*.bp" ! -name "*.mk" ! -name "*.json" \
-            -exec truncate -s 0 {} + 2>/dev/null || true
-    fi
-    for dir in "${WORKDIR}/cts" "${WORKDIR}/external/deqp"; do
-        [ -d "${dir}" ] || continue
-        find "${dir}" -type f -size +256k \
-            \( -name "*.mp4" -o -name "*.webm" -o -name "*.mkv" -o -name "*.avi" -o -name "*.yuv" \) \
-            -exec truncate -s 0 {} + 2>/dev/null || true
-    done
+    prune_heavy_media_payloads
 
     show_disk "after-prune"
 }
@@ -546,6 +571,9 @@ collect_logs() {
         ls -lh "${ARTIFACTS_DIR}" 2>/dev/null || true
     } > "${ARTIFACTS_DIR}/build-diagnostics.txt"
 
+    if [ -f "${ARTIFACTS_DIR}/sync.log" ]; then
+        tail -n 300 "${ARTIFACTS_DIR}/sync.log" > "${ARTIFACTS_DIR}/sync-tail.log" || true
+    fi
     if [ -f "${ARTIFACTS_DIR}/build.log" ]; then
         tail -n 400 "${ARTIFACTS_DIR}/build.log" > "${ARTIFACTS_DIR}/build-tail.log" || true
     fi
@@ -568,7 +596,7 @@ collect_logs() {
             echo '```'
             cat "${ARTIFACTS_DIR}/build-diagnostics.txt"
             echo '```'
-            for lf in error-tail.log build-tail.log; do
+            for lf in sync-tail.log error-tail.log build-tail.log; do
                 if [ -s "${ARTIFACTS_DIR}/${lf}" ]; then
                     echo "#### ${lf} (last 80 lines)"
                     echo '```'
@@ -581,7 +609,7 @@ collect_logs() {
 
     if [ "${BUILD_OUTCOME:-}" != "success" ]; then
         local log_files=()
-        for lf in build-diagnostics.txt disk-history.log breakfast.log build-tail.log error-tail.log siso-output-tail.log siso-info-tail.log siso_failed_commands.sh; do
+        for lf in build-diagnostics.txt disk-history.log sync-tail.log breakfast.log build-tail.log error-tail.log siso-output-tail.log siso-info-tail.log siso_failed_commands.sh; do
             [ -s "${ARTIFACTS_DIR}/${lf}" ] && log_files+=("${ARTIFACTS_DIR}/${lf}")
         done
         if [ "${#log_files[@]}" -gt 0 ]; then
@@ -595,7 +623,10 @@ collect_logs() {
 
 case "${1:-}" in
     prep) prep ;;
-    sync) sync_tree ;;
+    sync)
+        mkdir -p "${ARTIFACTS_DIR}"
+        sync_tree 2>&1 | tee "${ARTIFACTS_DIR}/sync.log"
+        ;;
     build) build_rom ;;
     collect) collect_logs ;;
     *)
