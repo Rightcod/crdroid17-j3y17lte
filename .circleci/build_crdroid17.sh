@@ -347,20 +347,26 @@ sync_tree() {
         "${WORKDIR}/.repo/local_manifests/j3y17lte_crdroid17.xml"
 
     # Sync build metadata first so active clang/rust toolchains are detected accurately.
+    local ALL_PROJECTS
+    ALL_PROJECTS="$(repo list -a -p)"
     local meta_repos=()
     for p in build/soong build/release vendor/lineage; do
-        if repo list -a -p | grep -qx "${p}"; then
+        if grep -qx "${p}" <<<"${ALL_PROJECTS}"; then
             meta_repos+=("${p}")
         fi
     done
+    if [ "${#meta_repos[@]}" -lt 2 ]; then
+        echo "[-] Expected build/soong and vendor/lineage in repo list, got: ${meta_repos[*]}" >&2
+        return 1
+    fi
     sync_batch "build-metadata" "${meta_repos[@]}"
     detect_active_toolchains
 
-    mapfile -t PREBUILT_HEAVY < <(repo list -a -p | grep -E '^prebuilts/(clang|rust)(/|$)' || true)
-    mapfile -t PREBUILT_OTHER < <(repo list -a -p | grep '^prebuilts/' | grep -vE '^prebuilts/(clang|rust)(/|$)' || true)
-    mapfile -t SRC_CTS_EXT_DEV < <(repo list -a -p | grep -E '^(cts|external|device)(/|$)' || true)
-    mapfile -t SRC_FW_SYS_ART < <(repo list -a -p | grep -E '^(frameworks|system|art|bionic|bootable|build|dalvik|libcore|libnativehelper)(/|$)' | grep -vE '^(build/soong|build/release)$' || true)
-    mapfile -t SRC_REST < <(repo list -a -p | grep -vE '^(prebuilts|cts|external|device|frameworks|system|art|bionic|bootable|build|dalvik|libcore|libnativehelper|vendor/lineage)(/|$)' || true)
+    mapfile -t PREBUILT_HEAVY < <(grep -E '^prebuilts/(clang|rust)(/|$)' <<<"${ALL_PROJECTS}" || true)
+    mapfile -t PREBUILT_OTHER < <(grep '^prebuilts/' <<<"${ALL_PROJECTS}" | grep -vE '^prebuilts/(clang|rust)(/|$)' || true)
+    mapfile -t SRC_CTS_EXT_DEV < <(grep -E '^(cts|external|device)(/|$)' <<<"${ALL_PROJECTS}" || true)
+    mapfile -t SRC_FW_SYS_ART < <(grep -E '^(frameworks|system|art|bionic|bootable|build|dalvik|libcore|libnativehelper)(/|$)' <<<"${ALL_PROJECTS}" | grep -vE '^(build/soong|build/release)$' || true)
+    mapfile -t SRC_REST < <(grep -vE '^(prebuilts|cts|external|device|frameworks|system|art|bionic|bootable|build|dalvik|libcore|libnativehelper|vendor/lineage)(/|$)' <<<"${ALL_PROJECTS}" || true)
 
     sync_batch "prebuilts-compilers" "${PREBUILT_HEAVY[@]}"
     prune_prebuilts_bloat
