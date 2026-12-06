@@ -14,6 +14,8 @@ CLEAN_DEBUG_SYMBOLS="${CLEAN_DEBUG_SYMBOLS:-true}"
 
 ACTIVE_CLANG=""
 DEFAULT_CLANG=""
+RS_CLANG="clang-3289846"
+RELEASE_CLANGS=""
 ACTIVE_RUST=""
 
 show_disk() {
@@ -171,29 +173,42 @@ sync_batch() {
 }
 
 detect_active_toolchains() {
-    ACTIVE_CLANG="$(python3 "${WORKDIR}/vendor/lineage/tools/get_clang_version.py" 2>/dev/null || true)"
+    ACTIVE_CLANG="$(ANDROID_BUILD_TOP="${WORKDIR}" python3 "${WORKDIR}/build/soong/scripts/get_clang_version.py" 2>/dev/null || true)"
     DEFAULT_CLANG="$(awk -F'"' '/ClangDefaultVersion[[:space:]]*=/{print $2; exit}' "${WORKDIR}/build/soong/cc/config/global.go" 2>/dev/null || true)"
+    RS_CLANG="$(awk -F'"' '/"RSClangVersion",[[:space:]]*"/{print $4; exit}' "${WORKDIR}/build/soong/cc/config/global.go" 2>/dev/null || echo "clang-3289846")"
+    if [ -d "${WORKDIR}/build/release" ]; then
+        RELEASE_CLANGS="$(grep -rhoE 'clang-r[0-9a-zA-Z]+' "${WORKDIR}/build/release" 2>/dev/null | sort -u | tr '\n' ' ' || true)"
+    fi
     ACTIVE_RUST="$(awk -F'"' '/RustDefaultVersion[[:space:]]*=/{print $2; exit}' "${WORKDIR}/build/soong/rust/config/global.go" 2>/dev/null || true)"
-    echo "[*] Active toolchains: clang=[${ACTIVE_CLANG} ${DEFAULT_CLANG}], rust=[${ACTIVE_RUST}]"
+    echo "[*] Active toolchains: clang=[${ACTIVE_CLANG} ${DEFAULT_CLANG} rs=${RS_CLANG} rel=(${RELEASE_CLANGS})], rust=[${ACTIVE_RUST}]"
 }
 
 prune_unused_toolchains() {
-    if [ -n "${ACTIVE_CLANG}" ] || [ -n "${DEFAULT_CLANG}" ]; then
-        if [ -d "${WORKDIR}/prebuilts/clang/host/linux-x86" ]; then
-            for d in "${WORKDIR}/prebuilts/clang/host/linux-x86"/clang-*; do
+    local clang_dir="${WORKDIR}/prebuilts/clang/host/linux-x86"
+    if [ -d "${clang_dir}" ] && { [ -n "${ACTIVE_CLANG}" ] || [ -n "${DEFAULT_CLANG}" ]; }; then
+        local keep_found=false
+        for c in "${ACTIVE_CLANG}" "${DEFAULT_CLANG}"; do
+            [ -n "${c}" ] && [ -d "${clang_dir}/${c}" ] && keep_found=true
+        done
+        if [ "${keep_found}" = "true" ]; then
+            for d in "${clang_dir}"/clang-*; do
                 [ -d "${d}" ] || continue
-                local b
+                local b keep=false
                 b="$(basename "${d}")"
-                if [ "${b}" = "clang-stable" ] || [ "${b}" = "${ACTIVE_CLANG}" ] || [ "${b}" = "${DEFAULT_CLANG}" ]; then
-                    continue
+                if [ "${b}" = "clang-stable" ] || [ "${b}" = "${ACTIVE_CLANG}" ] || [ "${b}" = "${DEFAULT_CLANG}" ] || [ "${b}" = "${RS_CLANG}" ]; then
+                    keep=true
+                elif [ -n "${RELEASE_CLANGS}" ] && grep -qw "${b}" <<<"${RELEASE_CLANGS}"; then
+                    keep=true
                 fi
+                [ "${keep}" = "true" ] && continue
+                echo "[*] Pruning unused clang toolchain ${b}..."
                 find "${d}" -type f -size +256k ! -name "Android.*" ! -name "*.bp" ! -name "*.mk" ! -name "*.json" \
                     -exec truncate -s 0 {} + 2>/dev/null || true
             done
         fi
     fi
 
-    if [ -n "${ACTIVE_RUST}" ] && [ -d "${WORKDIR}/prebuilts/rust/linux-x86" ]; then
+    if [ -n "${ACTIVE_RUST}" ] && [ -d "${WORKDIR}/prebuilts/rust/linux-x86/${ACTIVE_RUST}" ]; then
         for d in "${WORKDIR}/prebuilts/rust/linux-x86"/[0-9]*; do
             [ -d "${d}" ] || continue
             [ "$(basename "${d}")" = "${ACTIVE_RUST}" ] && continue
@@ -310,13 +325,19 @@ sync_tree() {
     cp -f "${META_DIR}/local_manifests/j3y17lte_crdroid17.xml" \
         "${WORKDIR}/.repo/local_manifests/j3y17lte_crdroid17.xml"
 
-    # Sync build/soong + vendor/lineage first so unused clang/rust toolchains can be pruned immediately.
-    sync_batch "build-metadata" build/soong vendor/lineage
+    # Sync build/soong + build/release + vendor/lineage first so active clang/rust toolchains are detected accurately.
+    local meta_repos=()
+    for p in build/soong build/release vendor/lineage; do
+        if repo list -a -p | grep -qx "${p}"; then
+            meta_repos+=("${p}")
+        fi
+    done
+    sync_batch "build-metadata" "${meta_repos[@]}"
     detect_active_toolchains
 
     mapfile -t PREBUILT_HEAVY < <(repo list -a -p | grep -E '^prebuilts/(clang|rust)(/|$)' || true)
     mapfile -t PREBUILT_OTHER < <(repo list -a -p | grep '^prebuilts/' | grep -vE '^prebuilts/(clang|rust)(/|$)' || true)
-    mapfile -t SOURCE_PROJECTS < <(repo list -a -p | grep -v '^prebuilts/' | grep -vE '^(build/soong|vendor/lineage)$' || true)
+    mapfile -t SOURCE_PROJECTS < <(repo list -a -p | grep -v '^prebuilts/' | grep -vE '^(build/soong|build/release|vendor/lineage)$' || true)
 
     sync_batch "prebuilts-compilers" "${PREBUILT_HEAVY[@]}"
     prune_prebuilts_git_and_bloat
@@ -357,6 +378,7 @@ sync_tree() {
     rm -rf "${WORKDIR}/.repo"
     find "${WORKDIR}" -maxdepth 6 -name ".git" -exec rm -rf {} + 2>/dev/null || true
 
+    detect_active_toolchains
     prune_unused_toolchains
 
     if [ -d "${WORKDIR}/device/google" ]; then
@@ -376,7 +398,8 @@ sync_tree() {
 upload_github_release() {
     local files=("$@")
     local build_num="${GITHUB_RUN_NUMBER:-${CIRCLE_BUILD_NUM:-manual}}"
-    local tag="crdroid17-ci-${build_num}"
+    local tag="${RELEASE_TAG:-crdroid17-ci-${build_num}}"
+    local release_name="${RELEASE_NAME:-crDroid 17 SM-J330F CI #${build_num}}"
     local repo="${GITHUB_REPOSITORY:-${CIRCLE_PROJECT_USERNAME:-}/${CIRCLE_PROJECT_REPONAME:-}}"
     local sha="${GITHUB_SHA:-${CIRCLE_SHA1:-HEAD}}"
     local token="${GH_RELEASE_TOKEN:-${GITHUB_TOKEN:-}}"
@@ -385,32 +408,44 @@ upload_github_release() {
         return 0
     fi
 
-    echo "[*] Creating/updating GitHub Release ${tag} in ${repo}..."
+    echo "[*] Publishing ${#files[@]} file(s) to GitHub Release ${tag} in ${repo}..."
     local resp release_id upload_url
     resp="$(curl -sSL -H "Authorization: Bearer ${token}" \
         -H "Accept: application/vnd.github+json" \
         "https://api.github.com/repos/${repo}/releases/tags/${tag}" || true)"
     release_id="$(python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("id",""))' <<<"${resp}" 2>/dev/null || true)"
 
+    if [ -n "${release_id}" ] && [ "${REPLACE_RELEASE:-false}" = "true" ]; then
+        curl -sSL -X DELETE \
+            -H "Authorization: Bearer ${token}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${repo}/releases/${release_id}" >/dev/null || true
+        curl -sSL -X DELETE \
+            -H "Authorization: Bearer ${token}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${repo}/git/refs/tags/${tag}" >/dev/null || true
+        release_id=""
+    fi
+
     if [ -z "${release_id}" ]; then
         resp="$(curl -fsSL -X POST \
             -H "Authorization: Bearer ${token}" \
             -H "Accept: application/vnd.github+json" \
-            -d "{\"tag_name\":\"${tag}\",\"name\":\"crDroid 17 SM-J330F CI #${build_num}\",\"body\":\"Automated arm64-only CI build from ${sha}.\",\"prerelease\":true}" \
-            "https://api.github.com/repos/${repo}/releases")"
+            -d "{\"tag_name\":\"${tag}\",\"name\":\"${release_name}\",\"body\":\"Automated arm64-only CI run #${build_num} (${sha}).\",\"prerelease\":true}" \
+            "https://api.github.com/repos/${repo}/releases" || true)"
     fi
 
     upload_url="$(python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("upload_url","").split("{")[0])' <<<"${resp}" 2>/dev/null || true)"
     if [ -z "${upload_url}" ]; then
-        echo "[!] Could not resolve GitHub Release upload_url; keeping CI artifacts only."
+        echo "[!] Could not resolve GitHub Release upload_url."
         return 0
     fi
 
     for f in "${files[@]}"; do
-        [ -f "${f}" ] || continue
+        [ -s "${f}" ] || continue
         local base
         base="$(basename "${f}")"
-        echo "[*] Uploading ${base} to GitHub Release..."
+        echo "[*] Uploading ${base} to GitHub Release ${tag}..."
         curl -fsSL -X POST \
             -H "Authorization: Bearer ${token}" \
             -H "Content-Type: application/octet-stream" \
@@ -437,7 +472,6 @@ build_rom() {
     fi
 
     # 60s heartbeat records disk/RAM/swap headroom up to any failure or completion.
-    mkdir -p "${ARTIFACTS_DIR}"
     df -h "${WORKDIR}" > "${ARTIFACTS_DIR}/disk-history.log" 2>/dev/null || true
     (
         while true; do
@@ -451,14 +485,24 @@ build_rom() {
     trap 'kill "${HB_PID}" 2>/dev/null || true' EXIT
 
     show_disk "before-build"
+    : > "${ARTIFACTS_DIR}/build.log"
 
     set +u
     source build/envsetup.sh
     export USE_THINLTO_CACHE=false
-    breakfast j3y17lte "${BUILD_VARIANT}"
-    echo "[*] Building crdroid_j3y17lte-${BUILD_VARIANT} (arm64-only) with -j${BUILD_JOBS}, highmem=${NINJA_HIGHMEM_NUM_JOBS}..."
-    mka bacon -j"${BUILD_JOBS}"
+    if ! breakfast j3y17lte "${BUILD_VARIANT}" >"${ARTIFACTS_DIR}/breakfast.log" 2>&1; then
+        cat "${ARTIFACTS_DIR}/breakfast.log"
+        cp -f "${ARTIFACTS_DIR}/breakfast.log" "${ARTIFACTS_DIR}/build.log"
+        return 1
+    fi
+    cat "${ARTIFACTS_DIR}/breakfast.log" | tee -a "${ARTIFACTS_DIR}/build.log"
+    echo "[*] Building crdroid_j3y17lte-${BUILD_VARIANT} (arm64-only) with -j${BUILD_JOBS}, highmem=${NINJA_HIGHMEM_NUM_JOBS}..." | tee -a "${ARTIFACTS_DIR}/build.log"
+    mka bacon -j"${BUILD_JOBS}" 2>&1 | tee -a "${ARTIFACTS_DIR}/build.log"
+    local mka_rc="${PIPESTATUS[0]}"
     set -u
+    if [ "${mka_rc}" -ne 0 ]; then
+        return "${mka_rc}"
+    fi
 
     show_disk "after-build"
 
@@ -496,11 +540,15 @@ collect_logs() {
     mkdir -p "${ARTIFACTS_DIR}"
     {
         echo "Timestamp: $(date -u -Is)"
+        echo "Build outcome: ${BUILD_OUTCOME:-unknown}"
         df -h "${WORKDIR}" / 2>/dev/null || df -h /
         free -h
         ls -lh "${ARTIFACTS_DIR}" 2>/dev/null || true
     } > "${ARTIFACTS_DIR}/build-diagnostics.txt"
 
+    if [ -f "${ARTIFACTS_DIR}/build.log" ]; then
+        tail -n 400 "${ARTIFACTS_DIR}/build.log" > "${ARTIFACTS_DIR}/build-tail.log" || true
+    fi
     if [ -f "${WORKDIR}/out/error.log" ]; then
         tail -n 400 "${WORKDIR}/out/error.log" > "${ARTIFACTS_DIR}/error-tail.log" || true
     fi
@@ -512,6 +560,36 @@ collect_logs() {
     fi
     if [ -f "${WORKDIR}/out/soong/siso_failed_commands.sh" ]; then
         cp -f "${WORKDIR}/out/soong/siso_failed_commands.sh" "${ARTIFACTS_DIR}/siso_failed_commands.sh" || true
+    fi
+
+    if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+        {
+            echo "### Build Diagnostics (outcome=${BUILD_OUTCOME:-unknown})"
+            echo '```'
+            cat "${ARTIFACTS_DIR}/build-diagnostics.txt"
+            echo '```'
+            for lf in error-tail.log build-tail.log; do
+                if [ -s "${ARTIFACTS_DIR}/${lf}" ]; then
+                    echo "#### ${lf} (last 80 lines)"
+                    echo '```'
+                    tail -n 80 "${ARTIFACTS_DIR}/${lf}"
+                    echo '```'
+                fi
+            done
+        } >> "${GITHUB_STEP_SUMMARY}" || true
+    fi
+
+    if [ "${BUILD_OUTCOME:-}" != "success" ]; then
+        local log_files=()
+        for lf in build-diagnostics.txt disk-history.log breakfast.log build-tail.log error-tail.log siso-output-tail.log siso-info-tail.log siso_failed_commands.sh; do
+            [ -s "${ARTIFACTS_DIR}/${lf}" ] && log_files+=("${ARTIFACTS_DIR}/${lf}")
+        done
+        if [ "${#log_files[@]}" -gt 0 ]; then
+            RELEASE_TAG="ci-latest-logs" \
+            RELEASE_NAME="crDroid 17 CI Latest Failure Logs" \
+            REPLACE_RELEASE="true" \
+            upload_github_release "${log_files[@]}" || true
+        fi
     fi
 }
 

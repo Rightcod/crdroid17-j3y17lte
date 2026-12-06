@@ -72,12 +72,16 @@ jobs:
         run: .circleci/build_crdroid17.sh sync
 
       - name: Build crDroid 17 (crdroid_j3y17lte arm64-only) and stage ZIP
+        id: build_step
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: .circleci/build_crdroid17.sh build
 
       - name: Collect diagnostics and build logs
         if: always()
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BUILD_OUTCOME: ${{ steps.build_step.outcome }}
         run: .circleci/build_crdroid17.sh collect
 
       - name: Upload build artifacts and logs
