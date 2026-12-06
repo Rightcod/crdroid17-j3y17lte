@@ -23,10 +23,28 @@ prep() {
     free -h
     show_disk "initial"
 
+    echo "[*] Purging heavy preinstalled packages before stopping services / deleting dirs..."
+    while sudo fuser /var/lib/dpkg/lock-frontend /var/lib/apt/lists/lock /var/cache/apt/archives/lock >/dev/null 2>&1; do
+        sleep 2
+    done
+    if command -v snap >/dev/null 2>&1; then
+        for s in $(snap list 2>/dev/null | awk 'NR>1 && $1 != "snapd" {print $1}'); do
+            sudo snap remove --purge "$s" 2>/dev/null || true
+        done
+    fi
+    sudo dpkg --configure -a 2>/dev/null || true
+    for pkg in google-cloud-cli azure-cli google-chrome-stable firefox; do
+        if ! sudo apt-get purge -y "${pkg}" 2>/dev/null; then
+            sudo rm -f "/var/lib/dpkg/info/${pkg}."* 2>/dev/null || true
+            sudo dpkg --remove --force-remove-reinstreq "${pkg}" 2>/dev/null || true
+        fi
+    done
+    sudo apt-get autoremove -y --purge 2>/dev/null || true
+
     echo "[*] Stopping heavy unused CI services..."
     sudo systemctl stop docker docker.socket containerd snapd snapd.socket 2>/dev/null || true
 
-    echo "[*] Reclaiming preinstalled VM bloat from 150 GB root SSD..."
+    echo "[*] Reclaiming preinstalled VM bloat from root SSD..."
     sudo docker system prune -af --volumes 2>/dev/null || true
     sudo rm -rf \
         /var/lib/docker/* \
@@ -59,20 +77,10 @@ prep() {
         /usr/local/lib/node_modules \
         /usr/local/share/boost \
         /usr/local/share/powershell \
-        /var/cache/* \
         /root/.cache/* || true
 
     sudo swapoff -a 2>/dev/null || true
     sudo rm -f /swapfile /swap.img /mnt/swapfile 2>/dev/null || true
-
-    if command -v snap >/dev/null 2>&1; then
-        for s in $(snap list 2>/dev/null | awk 'NR>1 && $1 != "snapd" {print $1}'); do
-            sudo snap remove --purge "$s" 2>/dev/null || true
-        done
-    fi
-
-    sudo apt-get purge -y google-cloud-cli azure-cli google-chrome-stable firefox 2>/dev/null || true
-    sudo apt-get autoremove -y --purge 2>/dev/null || true
     sudo journalctl --vacuum-time=1m 2>/dev/null || true
 
     mkdir -p "${WORKDIR}"
