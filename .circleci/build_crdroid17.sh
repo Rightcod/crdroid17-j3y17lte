@@ -76,6 +76,14 @@ prep() {
         /usr/local/lib/node_modules \
         /usr/local/share/boost \
         /usr/local/share/powershell \
+        /usr/local/share/vcpkg \
+        /usr/share/miniconda \
+        /opt/az \
+        /opt/codeql* \
+        /root/.rustup \
+        /root/.cargo \
+        "${HOME}/.rustup" \
+        "${HOME}/.cargo" \
         /root/.cache/* || true
 
     sudo swapoff -a 2>/dev/null || true
@@ -91,17 +99,17 @@ prep() {
     avail_gb="$(df -BG --output=avail "${swap_dir}" 2>/dev/null | awk 'NR==2{gsub(/[^0-9]/,"",$1); print $1+0}' || echo 0)"
     if [ "${swap_dev}" != "${work_dev}" ]; then
         if [ "${avail_gb}" -ge 30 ]; then
-            swap_gb=12
+            swap_gb=14
         elif [ "${avail_gb}" -ge 20 ]; then
-            swap_gb=8
+            swap_gb=10
         fi
     else
-        if [ "${avail_gb}" -ge 105 ]; then
-            swap_gb=10
+        if [ "${avail_gb}" -ge 100 ]; then
+            swap_gb=14
         elif [ "${avail_gb}" -ge 85 ]; then
-            swap_gb=8
+            swap_gb=12
         elif [ "${avail_gb}" -ge 70 ]; then
-            swap_gb=6
+            swap_gb=8
         fi
     fi
 
@@ -325,7 +333,7 @@ prune_heavy_media_payloads() {
     for dir in "${WORKDIR}/cts" "${WORKDIR}/external/deqp"; do
         [ -d "${dir}" ] || continue
         find "${dir}" -type f -size +256k \
-            \( -name "*.mp4" -o -name "*.webm" -o -name "*.mkv" -o -name "*.avi" -o -name "*.yuv" \) \
+            \( -name "*.mp4" -o -name "*.webm" -o -name "*.mkv" -o -name "*.avi" -o -name "*.yuv" -o -name "*.mov" -o -name "*.ts" -o -name "*.h264" -o -name "*.hevc" -o -name "*.vp9" -o -name "*.ivf" -o -name "*.flac" -o -name "*.wav" -o -name "*.mp3" -o -name "*.ogg" -o -name "*.bmp" \) \
             -exec truncate -s 0 {} + 2>/dev/null || true
     done
 }
@@ -496,8 +504,8 @@ build_rom() {
     export SOONG_NINJA=ninja
     export SOONG_INCREMENTAL_ANALYSIS=false
     export NINJA_HIGHMEM_NUM_JOBS="${NINJA_HIGHMEM_NUM_JOBS:-1}"
-    export GOGC=55
-    unset GOMEMLIMIT || true
+    export GOGC=25
+    export GOMEMLIMIT=18GiB
     if [ "${CLEAN_DEBUG_SYMBOLS}" = "true" ]; then
         export CLANG_DEFAULT_DEBUG_LEVEL=debug_level_0
     fi
