@@ -176,9 +176,9 @@ detect_active_toolchains() {
     ACTIVE_CLANG="$(ANDROID_BUILD_TOP="${WORKDIR}" python3 "${WORKDIR}/build/soong/scripts/get_clang_version.py" 2>/dev/null || true)"
     DEFAULT_CLANG="$(awk -F'"' '/ClangDefaultVersion[[:space:]]*=/{print $2; exit}' "${WORKDIR}/build/soong/cc/config/global.go" 2>/dev/null || true)"
     RS_CLANG="$(awk -F'"' '/"RSClangVersion",[[:space:]]*"/{print $4; exit}' "${WORKDIR}/build/soong/cc/config/global.go" 2>/dev/null || echo "clang-3289846")"
-    # Only scan current trunk/bp* release flag_values, never legacy ap* releases.
-    if [ -d "${WORKDIR}/build/release/flag_values" ]; then
-        RELEASE_CLANGS="$(find "${WORKDIR}/build/release/flag_values" -maxdepth 2 \( -path '*/trunk_staging/*' -o -path '*/bp*' \) -name 'RELEASE_BUILD_CLANG_VERSION*' -exec grep -hoE 'clang-r[0-9a-zA-Z]+' {} + 2>/dev/null | sort -u | tr '\n' ' ' || true)"
+    # Only keep trunk_staging release clang in addition to Active/Default/RS clang
+    if [ -f "${WORKDIR}/build/release/flag_values/trunk_staging/RELEASE_BUILD_CLANG_VERSION.textproto" ]; then
+        RELEASE_CLANGS="$(grep -hoE 'clang-r[0-9a-zA-Z]+' "${WORKDIR}/build/release/flag_values/trunk_staging/RELEASE_BUILD_CLANG_VERSION.textproto" 2>/dev/null | sort -u | tr '\n' ' ' || true)"
     fi
     ACTIVE_RUST="$(awk -F'"' '/RustDefaultVersion[[:space:]]*=/{print $2; exit}' "${WORKDIR}/build/soong/rust/config/global.go" 2>/dev/null || true)"
     echo "[*] Active toolchains: clang=[${ACTIVE_CLANG} ${DEFAULT_CLANG} rs=${RS_CLANG} rel=(${RELEASE_CLANGS})], rust=[${ACTIVE_RUST}]"
