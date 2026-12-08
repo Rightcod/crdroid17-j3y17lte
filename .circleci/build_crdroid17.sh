@@ -514,14 +514,14 @@ shrink_swapfile_for_ninja() {
     if [ "${cur_gb}" -le 4 ]; then
         return 0
     fi
-    echo "[*] Soong+Kati finished; shrinking SSD swapfile from ${cur_gb}G to 3G (+4G zram = 7G swap) to free SSD space for out/ + ccache..."
+    echo "[*] Soong+Kati finished; shrinking SSD swapfile from ${cur_gb}G to 4G (+4G zram = 8G swap) to free SSD space for out/ + ccache..."
     sudo swapoff "${swap_file}" 2>/dev/null || return 0
     sudo rm -f "${swap_file}"
     for method in fallocate dd; do
         if [ "${method}" = "fallocate" ]; then
-            sudo fallocate -l 3G "${swap_file}" 2>/dev/null || continue
+            sudo fallocate -l 4G "${swap_file}" 2>/dev/null || continue
         else
-            sudo dd if=/dev/zero of="${swap_file}" bs=1M count=3072 status=none 2>/dev/null || break
+            sudo dd if=/dev/zero of="${swap_file}" bs=1M count=4096 status=none 2>/dev/null || break
         fi
         if sudo chmod 600 "${swap_file}" && sudo mkswap "${swap_file}" >/dev/null 2>&1 && sudo swapon -p 10 "${swap_file}" 2>/dev/null; then
             break
