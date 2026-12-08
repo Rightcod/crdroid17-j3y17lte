@@ -53,14 +53,17 @@ jobs:
             mnt_total="$(df -BG --output=size /mnt | awk 'NR==2{gsub(/[^0-9]/,"",$1); print $1+0}')"
             root_total="$(df -BG --output=size / | awk 'NR==2{gsub(/[^0-9]/,"",$1); print $1+0}')"
             if [ "${mnt_total}" -ge "${root_total}" ]; then
-              sudo mkdir -p /mnt/crdroid-17.0
-              sudo chown -R "$(id -u):$(id -g)" /mnt/crdroid-17.0
+              sudo mkdir -p /mnt/crdroid-17.0 /mnt/.ccache
+              sudo chown -R "$(id -u):$(id -g)" /mnt/crdroid-17.0 /mnt/.ccache
               echo "WORKDIR=/mnt/crdroid-17.0" >> "${GITHUB_ENV}"
+              echo "CCACHE_DIR=/mnt/.ccache" >> "${GITHUB_ENV}"
               echo "SWAP_FILE=/swapfile" >> "${GITHUB_ENV}"
               exit 0
             fi
           fi
+          mkdir -p "${{ runner.temp }}/.ccache"
           echo "WORKDIR=${{ runner.temp }}/crdroid-17.0" >> "${GITHUB_ENV}"
+          echo "CCACHE_DIR=${{ runner.temp }}/.ccache" >> "${GITHUB_ENV}"
           echo "SWAP_FILE=/swapfile" >> "${GITHUB_ENV}"
 
       - name: Prepare VM, reclaim disk bloat, configure zram/swap, install deps
@@ -73,14 +76,17 @@ jobs:
 
       - name: Build crDroid 17 (crdroid_j3y17lte arm64-only) and stage ZIP
         id: build_step
+        timeout-minutes: 285
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
         run: .circleci/build_crdroid17.sh build
 
-      - name: Collect diagnostics and build logs
+      - name: Collect diagnostics, save ccache to Google Drive, and upload logs
         if: always()
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
           BUILD_OUTCOME: ${{ steps.build_step.outcome }}
         run: .circleci/build_crdroid17.sh collect
 

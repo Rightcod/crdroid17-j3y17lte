@@ -78,7 +78,11 @@ prep() {
         /usr/local/share/powershell \
         /usr/local/share/vcpkg \
         /usr/share/miniconda \
+        /usr/lib/jvm \
+        /usr/share/gradle* \
+        /usr/share/kotlinc* \
         /opt/az \
+        /opt/mssql-tools* \
         /opt/codeql* \
         /root/.rustup \
         /root/.cargo \
@@ -150,15 +154,23 @@ prep() {
         NCURSES_PKGS+=(libncurses6)
     fi
     sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get install -y --no-install-recommends \
-        bc bison build-essential curl flex g++-multilib gcc-multilib \
+        bc bison build-essential ccache curl flex g++-multilib gcc-multilib \
         git git-lfs gnupg gperf imagemagick lib32readline-dev \
         lib32z1-dev libelf-dev liblz4-tool \
         libsdl1.2-dev libssl-dev libxml2 libxml2-utils lzop patchelf \
-        pngcrush python-is-python3 python3 rsync schedtool squashfs-tools \
-        unzip xsltproc zip zlib1g-dev "${NCURSES_PKGS[@]}"
-    sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get purge -y ccache 2>/dev/null || true
+        pngcrush python-is-python3 python3 rclone rsync schedtool squashfs-tools \
+        unzip xsltproc zip zlib1g-dev zstd "${NCURSES_PKGS[@]}"
     sudo apt-get clean
     sudo rm -rf /var/lib/apt/lists/*
+
+    if ! command -v rclone >/dev/null 2>&1; then
+        echo "[*] Installing rclone static binary..."
+        mkdir -p "${HOME}/bin"
+        curl -fsSL https://downloads.rclone.org/rclone-current-linux-amd64.zip -o /tmp/rclone.zip
+        unzip -q -j /tmp/rclone.zip "*/rclone" -d "${HOME}/bin"
+        chmod +x "${HOME}/bin/rclone"
+        rm -f /tmp/rclone.zip
+    fi
 
     echo "[*] Installing repo tool..."
     mkdir -p "${HOME}/bin"
@@ -333,7 +345,7 @@ prune_heavy_media_payloads() {
     for dir in "${WORKDIR}/cts" "${WORKDIR}/external/deqp"; do
         [ -d "${dir}" ] || continue
         find "${dir}" -type f -size +256k \
-            \( -name "*.mp4" -o -name "*.webm" -o -name "*.mkv" -o -name "*.avi" -o -name "*.yuv" -o -name "*.mov" -o -name "*.ts" -o -name "*.h264" -o -name "*.hevc" -o -name "*.vp9" -o -name "*.ivf" -o -name "*.flac" -o -name "*.wav" -o -name "*.mp3" -o -name "*.ogg" -o -name "*.bmp" \) \
+            \( -name "*.mp4" -o -name "*.webm" -o -name "*.mkv" -o -name "*.avi" -o -name "*.yuv" -o -name "*.mov" -o -name "*.ts" -o -name "*.h264" -o -name "*.hevc" -o -name "*.vp9" -o -name "*.ivf" -o -name "*.flac" -o -name "*.wav" -o -name "*.mp3" -o -name "*.ogg" -o -name "*.bmp" -o -name "*.png" -o -name "*.jpg" -o -name "*.jpeg" -o -name "*.webp" -o -name "*.raw" \) \
             -exec truncate -s 0 {} + 2>/dev/null || true
     done
 }
@@ -434,6 +446,180 @@ sync_tree() {
     show_disk "after-prune"
 }
 
+GDRIVE_FOLDER="${GDRIVE_FOLDER:-crdroid17-j3y17lte}"
+CCACHE_ARCHIVE_NAME="${CCACHE_ARCHIVE_NAME:-ccache-arm64.tar.zst}"
+CCACHE_MAXSIZE="${CCACHE_MAXSIZE:-6.0G}"
+RCLONE_REMOTE=""
+
+setup_rclone() {
+    [ -n "${RCLONE_CONF:-}" ] || return 1
+    command -v rclone >/dev/null 2>&1 || return 1
+
+    local conf_dir="${HOME}/.config/rclone"
+    local conf_file="${conf_dir}/rclone.conf"
+    mkdir -p "${conf_dir}"
+    printf '%s\n' "${RCLONE_CONF}" > "${conf_file}"
+    if ! grep -qE '^[[:space:]]*\[[^]]+\]' "${conf_file}"; then
+        tr -d ' \t\r\n' < "${conf_file}" | base64 -d > "${conf_file}.dec" 2>/dev/null || true
+        if grep -qE '^[[:space:]]*\[[^]]+\]' "${conf_file}.dec"; then
+            mv -f "${conf_file}.dec" "${conf_file}"
+        else
+            rm -f "${conf_file}.dec" "${conf_file}"
+            echo "[!] RCLONE_CONF is neither INI nor base64-INI; skipping Google Drive sync."
+            return 1
+        fi
+    fi
+    chmod 600 "${conf_file}"
+
+    RCLONE_REMOTE="$(rclone listremotes 2>/dev/null | head -n1 || true)"
+    if [ -z "${RCLONE_REMOTE}" ]; then
+        echo "[!] No remote found in RCLONE_CONF; skipping Google Drive sync."
+        return 1
+    fi
+    echo "[*] Google Drive remote configured (${RCLONE_REMOTE}${GDRIVE_FOLDER}/)."
+    return 0
+}
+
+setup_ccache() {
+    CCACHE_DIR="${CCACHE_DIR:-${RUNNER_TEMP:-${HOME}}/.ccache}"
+    mkdir -p "${CCACHE_DIR}"
+
+    export USE_CCACHE=1
+    export CCACHE_EXEC="$(command -v ccache)"
+    export CCACHE_DIR
+    export CCACHE_COMPILERCHECK=content
+    export CCACHE_SLOPPINESS="time_macros,include_file_mtime,include_file_ctime,file_macro"
+    export CCACHE_BASEDIR="/"
+    export CCACHE_CPP2=true
+
+    cat > "${CCACHE_DIR}/ccache.conf" << EOF
+max_size = ${CCACHE_MAXSIZE}
+compression = true
+compression_level = 3
+compiler_check = content
+sloppiness = time_macros,include_file_mtime,include_file_ctime,file_macro
+base_dir = /
+hash_dir = false
+EOF
+    ccache --set-config=cache_dir="${CCACHE_DIR}" >/dev/null 2>&1 || true
+    echo "[*] ccache enabled at $(ccache -k cache_dir 2>/dev/null || echo "${CCACHE_DIR}") (max_size=${CCACHE_MAXSIZE}, zstd)."
+}
+
+shrink_swapfile_for_ninja() {
+    local swap_file="${SWAP_FILE:-/swapfile}"
+    [ -f "${swap_file}" ] || return 0
+    local cur_gb
+    cur_gb="$(du -BG "${swap_file}" 2>/dev/null | awk '{gsub(/[^0-9]/,"",$1); print $1+0}' || echo 0)"
+    if [ "${cur_gb}" -le 4 ]; then
+        return 0
+    fi
+    echo "[*] Soong+Kati finished; shrinking SSD swapfile from ${cur_gb}G to 3G (+4G zram = 7G swap) to free SSD space for out/ + ccache..."
+    sudo swapoff "${swap_file}" 2>/dev/null || return 0
+    sudo rm -f "${swap_file}"
+    for method in fallocate dd; do
+        if [ "${method}" = "fallocate" ]; then
+            sudo fallocate -l 3G "${swap_file}" 2>/dev/null || continue
+        else
+            sudo dd if=/dev/zero of="${swap_file}" bs=1M count=3072 status=none 2>/dev/null || break
+        fi
+        if sudo chmod 600 "${swap_file}" && sudo mkswap "${swap_file}" >/dev/null 2>&1 && sudo swapon -p 10 "${swap_file}" 2>/dev/null; then
+            break
+        fi
+        sudo rm -f "${swap_file}"
+    done
+    swapon --show || true
+    show_disk "after-swap-shrink"
+}
+
+restore_ccache() {
+    setup_rclone || return 0
+    local remote_path="${RCLONE_REMOTE}${GDRIVE_FOLDER}/${CCACHE_ARCHIVE_NAME}"
+    local tmp_tar="/tmp/${CCACHE_ARCHIVE_NAME}"
+
+    if ! rclone lsf "${remote_path}" 2>/dev/null | grep -qx "${CCACHE_ARCHIVE_NAME}"; then
+        echo "[*] No warm ${CCACHE_ARCHIVE_NAME} on Google Drive yet (cold cache run)."
+        return 0
+    fi
+
+    echo "[*] Downloading warm ${CCACHE_ARCHIVE_NAME} from Google Drive..."
+    rm -f "${tmp_tar}"
+    if rclone copyto --retries=3 --transfers=4 "${remote_path}" "${tmp_tar}" && [ -s "${tmp_tar}" ]; then
+        if tar --zstd -xf "${tmp_tar}" -C "${CCACHE_DIR}"; then
+            setup_ccache
+            touch "${CCACHE_DIR}/.restored_marker"
+            echo "[+] Restored warm ccache ($(du -sh "${CCACHE_DIR}" | awk '{print $1}'))."
+        else
+            echo "[!] Failed extracting ${CCACHE_ARCHIVE_NAME}; starting with empty ccache."
+            rm -rf "${CCACHE_DIR:?}"/*
+            setup_ccache
+        fi
+    else
+        echo "[!] Download failed for ${CCACHE_ARCHIVE_NAME}; continuing with cold ccache."
+    fi
+    rm -f "${tmp_tar}"
+}
+
+save_ccache() {
+    [ -n "${CCACHE_DIR:-}" ] && [ -d "${CCACHE_DIR}" ] || return 0
+    setup_rclone || return 0
+
+    local size_mb
+    size_mb="$(du -sm "${CCACHE_DIR}" 2>/dev/null | awk '{print $1+0}')"
+    if [ "${size_mb}" -lt 32 ]; then
+        echo "[*] ccache size (${size_mb} MiB) too small to upload."
+        return 0
+    fi
+
+    if [ -f "${CCACHE_DIR}/.restored_marker" ]; then
+        local changed
+        changed="$(find "${CCACHE_DIR}" -type f -newer "${CCACHE_DIR}/.restored_marker" ! -name 'ccache.conf' ! -name '.restored_marker' -print -quit 2>/dev/null || true)"
+        if [ -z "${changed}" ]; then
+            echo "[*] ccache unchanged since Google Drive restore; skipping re-upload."
+            return 0
+        fi
+    fi
+
+    if [ -d "${WORKDIR}/out" ]; then
+        echo "[*] Clearing ${WORKDIR}/out after staging logs/artifacts so ccache packing has ample SSD headroom..."
+        rm -rf "${WORKDIR}/out"
+    fi
+
+    local tmp_tar="/tmp/${CCACHE_ARCHIVE_NAME}"
+    rm -f "${tmp_tar}" "${CCACHE_DIR}/.restored_marker"
+    echo "[*] Packing ccache (${size_mb} MiB) with zstd for Google Drive..."
+    if tar -I "zstd -T0 -1" -cf "${tmp_tar}" -C "${CCACHE_DIR}" .; then
+        local remote_path="${RCLONE_REMOTE}${GDRIVE_FOLDER}/${CCACHE_ARCHIVE_NAME}"
+        echo "[*] Uploading ${CCACHE_ARCHIVE_NAME} ($(du -sh "${tmp_tar}" | awk '{print $1}')) to Google Drive..."
+        rclone mkdir "${RCLONE_REMOTE}${GDRIVE_FOLDER}" >/dev/null 2>&1 || true
+        if rclone copyto --retries=3 --transfers=4 --drive-chunk-size=64M "${tmp_tar}" "${remote_path}"; then
+            echo "[+] Warm ccache saved to ${remote_path}"
+        else
+            echo "[!] Failed uploading ${CCACHE_ARCHIVE_NAME} to Google Drive."
+        fi
+    else
+        echo "[!] Failed creating ${tmp_tar}; skipping Google Drive ccache upload."
+    fi
+    rm -f "${tmp_tar}"
+}
+
+upload_to_gdrive() {
+    local files=("$@")
+    [ "${#files[@]}" -gt 0 ] || return 0
+    setup_rclone || return 0
+
+    local build_num="${GITHUB_RUN_NUMBER:-${CIRCLE_BUILD_NUM:-manual}}"
+    local dest_dir="${RCLONE_REMOTE}${GDRIVE_FOLDER}/builds/run-${build_num}"
+    echo "[*] Uploading ${#files[@]} artifact(s) to Google Drive (${dest_dir})..."
+    rclone mkdir "${dest_dir}" >/dev/null 2>&1 || true
+    for f in "${files[@]}"; do
+        [ -s "${f}" ] || continue
+        local base
+        base="$(basename "${f}")"
+        rclone copyto --retries=3 --drive-chunk-size=64M "${f}" "${dest_dir}/${base}" \
+            || echo "[!] Google Drive upload failed for ${base}"
+    done
+}
+
 upload_github_release() {
     local files=("$@")
     local build_num="${GITHUB_RUN_NUMBER:-${CIRCLE_BUILD_NUM:-manual}}"
@@ -482,8 +668,13 @@ upload_github_release() {
 
     for f in "${files[@]}"; do
         [ -s "${f}" ] || continue
-        local base
+        local base size_bytes
         base="$(basename "${f}")"
+        size_bytes="$(stat -c '%s' "${f}" 2>/dev/null || echo 0)"
+        if [ "${size_bytes}" -ge 2097152000 ]; then
+            echo "[*] Skipping GitHub Release upload for ${base} (${size_bytes} bytes >= 2 GiB GitHub limit; uploaded to Google Drive)."
+            continue
+        fi
         echo "[*] Uploading ${base} to GitHub Release ${tag}..."
         curl -fsSL -X POST \
             -H "Authorization: Bearer ${token}" \
@@ -498,8 +689,7 @@ build_rom() {
     mkdir -p "${ARTIFACTS_DIR}"
     cd "${WORKDIR}"
 
-    rm -rf "${HOME}/.ccache"
-    unset USE_CCACHE CCACHE_DIR CCACHE_EXEC CCACHE_MAXSIZE || true
+    setup_ccache
     export SKIP_ABI_CHECKS=true
     export SOONG_NINJA=ninja
     export SOONG_INCREMENTAL_ANALYSIS=false
@@ -535,10 +725,25 @@ build_rom() {
         return 1
     fi
     cat "${ARTIFACTS_DIR}/breakfast.log" | tee -a "${ARTIFACTS_DIR}/build.log"
-    echo "[*] Building crdroid_j3y17lte-${BUILD_VARIANT} (arm64-only) with -j${BUILD_JOBS}, highmem=${NINJA_HIGHMEM_NUM_JOBS}..." | tee -a "${ARTIFACTS_DIR}/build.log"
+    echo "[*] Phase 1: generating Soong/Kati ninja graph for crdroid_j3y17lte-${BUILD_VARIANT} (--skip-ninja)..." | tee -a "${ARTIFACTS_DIR}/build.log"
+    mka --skip-ninja bacon 2>&1 | tee -a "${ARTIFACTS_DIR}/build.log"
+    local soong_rc="${PIPESTATUS[0]}"
+    if [ "${soong_rc}" -ne 0 ]; then
+        set -u
+        return "${soong_rc}"
+    fi
+
+    shrink_swapfile_for_ninja 2>&1 | tee -a "${ARTIFACTS_DIR}/build.log" || true
+    restore_ccache 2>&1 | tee -a "${ARTIFACTS_DIR}/build.log" || true
+    ccache -z >/dev/null 2>&1 || true
+
+    echo "[*] Phase 2: building crdroid_j3y17lte-${BUILD_VARIANT} (arm64-only) with -j${BUILD_JOBS}, highmem=${NINJA_HIGHMEM_NUM_JOBS}..." | tee -a "${ARTIFACTS_DIR}/build.log"
+    ccache -s 2>/dev/null | tee -a "${ARTIFACTS_DIR}/build.log" || true
     mka bacon -j"${BUILD_JOBS}" 2>&1 | tee -a "${ARTIFACTS_DIR}/build.log"
     local mka_rc="${PIPESTATUS[0]}"
     set -u
+    echo "=== ccache stats (after build) ===" | tee -a "${ARTIFACTS_DIR}/build.log"
+    ccache -s 2>/dev/null | tee -a "${ARTIFACTS_DIR}/build.log" || true
     if [ "${mka_rc}" -ne 0 ]; then
         return "${mka_rc}"
     fi
@@ -571,17 +776,22 @@ build_rom() {
         exit 1
     fi
 
+    upload_to_gdrive "${staged[@]}"
     upload_github_release "${staged[@]}"
     echo "[+] Build & artifact staging completed cleanly!"
 }
 
 collect_logs() {
+    export PATH="${HOME}/bin:${PATH}"
     mkdir -p "${ARTIFACTS_DIR}"
     {
         echo "Timestamp: $(date -u -Is)"
         echo "Build outcome: ${BUILD_OUTCOME:-unknown}"
         df -h "${WORKDIR}" / 2>/dev/null || df -h /
         free -h
+        if [ -n "${CCACHE_DIR:-}" ] && command -v ccache >/dev/null 2>&1; then
+            CCACHE_DIR="${CCACHE_DIR}" ccache -s 2>/dev/null || true
+        fi
         ls -lh "${ARTIFACTS_DIR}" 2>/dev/null || true
     } > "${ARTIFACTS_DIR}/build-diagnostics.txt"
 
@@ -633,6 +843,8 @@ collect_logs() {
             upload_github_release "${log_files[@]}" || true
         fi
     fi
+
+    save_ccache || true
 }
 
 case "${1:-}" in
