@@ -196,12 +196,15 @@ detect_active_toolchains() {
     ACTIVE_CLANG="$(ANDROID_BUILD_TOP="${WORKDIR}" python3 "${WORKDIR}/build/soong/scripts/get_clang_version.py" 2>/dev/null || true)"
     DEFAULT_CLANG="$(awk -F'"' '/ClangDefaultVersion[[:space:]]*=/{print $2; exit}' "${WORKDIR}/build/soong/cc/config/global.go" 2>/dev/null || true)"
     RS_CLANG="$(awk -F'"' '/"RSClangVersion",[[:space:]]*"/{print $4; exit}' "${WORKDIR}/build/soong/cc/config/global.go" 2>/dev/null || echo "clang-3289846")"
-    # Only keep trunk_staging release clang in addition to Active/Default/RS clang
-    if [ -f "${WORKDIR}/build/release/flag_values/trunk_staging/RELEASE_BUILD_CLANG_VERSION.textproto" ]; then
-        RELEASE_CLANGS="$(grep -hoE 'clang-r[0-9a-zA-Z]+' "${WORKDIR}/build/release/flag_values/trunk_staging/RELEASE_BUILD_CLANG_VERSION.textproto" 2>/dev/null | sort -u | tr '\n' ' ' || true)"
-    fi
+    TARGET_REL="$(awk -F'=' '/^aosp_target_release=/{print $2; exit}' "${WORKDIR}/vendor/lineage/vars/aosp_target_release" 2>/dev/null || true)"
+    RELEASE_CLANGS="$(grep -hoE 'clang-r[0-9a-zA-Z]+' \
+        ${TARGET_REL:+"${WORKDIR}/vendor/lineage/release/flag_values/${TARGET_REL}/RELEASE_BUILD_CLANG_VERSION.textproto"} \
+        ${TARGET_REL:+"${WORKDIR}/build/release/flag_values/${TARGET_REL}/RELEASE_BUILD_CLANG_VERSION.textproto"} \
+        "${WORKDIR}/build/release/flag_values/trunk_staging/RELEASE_BUILD_CLANG_VERSION.textproto" \
+        "${WORKDIR}/vendor/lineage/release/flag_values"/*/RELEASE_BUILD_CLANG_VERSION.textproto \
+        2>/dev/null | sort -u | tr '\n' ' ' || true)"
     ACTIVE_RUST="$(awk -F'"' '/RustDefaultVersion[[:space:]]*=/{print $2; exit}' "${WORKDIR}/build/soong/rust/config/global.go" 2>/dev/null || true)"
-    echo "[*] Active toolchains: clang=[${ACTIVE_CLANG} ${DEFAULT_CLANG} rs=${RS_CLANG} rel=(${RELEASE_CLANGS})], rust=[${ACTIVE_RUST}]"
+    echo "[*] Active toolchains: target_release=[${TARGET_REL:-unknown}] clang=[${ACTIVE_CLANG} ${DEFAULT_CLANG} rs=${RS_CLANG} rel=(${RELEASE_CLANGS})], rust=[${ACTIVE_RUST}]"
 }
 
 prune_unused_toolchains() {
