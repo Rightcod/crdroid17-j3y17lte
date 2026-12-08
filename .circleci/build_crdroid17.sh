@@ -458,9 +458,9 @@ setup_rclone() {
     local conf_dir="${HOME}/.config/rclone"
     local conf_file="${conf_dir}/rclone.conf"
     mkdir -p "${conf_dir}"
-    printf '%s\n' "${RCLONE_CONF}" > "${conf_file}"
+    printf '%s\n' "${RCLONE_CONF}" | tr -d '\r' > "${conf_file}"
     if ! grep -qE '^[[:space:]]*\[[^]]+\]' "${conf_file}"; then
-        tr -d ' \t\r\n' < "${conf_file}" | base64 -d > "${conf_file}.dec" 2>/dev/null || true
+        tr -d ' \t\r\n' < "${conf_file}" | base64 -d | tr -d '\r' > "${conf_file}.dec" 2>/dev/null || true
         if grep -qE '^[[:space:]]*\[[^]]+\]' "${conf_file}.dec"; then
             mv -f "${conf_file}.dec" "${conf_file}"
         else
@@ -470,6 +470,7 @@ setup_rclone() {
         fi
     fi
     chmod 600 "${conf_file}"
+    export RCLONE_CONFIG="${conf_file}"
 
     RCLONE_REMOTE="$(rclone listremotes 2>/dev/null | head -n1 || true)"
     if [ -z "${RCLONE_REMOTE}" ]; then
@@ -533,10 +534,11 @@ shrink_swapfile_for_ninja() {
 
 restore_ccache() {
     setup_rclone || return 0
-    local remote_path="${RCLONE_REMOTE}${GDRIVE_FOLDER}/${CCACHE_ARCHIVE_NAME}"
-    local tmp_tar="/tmp/${CCACHE_ARCHIVE_NAME}"
+    local remote_dir="${RCLONE_REMOTE}${GDRIVE_FOLDER}"
+    local remote_path="${remote_dir}/${CCACHE_ARCHIVE_NAME}"
+    local tmp_tar="$(dirname "${CCACHE_DIR}")/${CCACHE_ARCHIVE_NAME}"
 
-    if ! rclone lsf "${remote_path}" 2>/dev/null | grep -qx "${CCACHE_ARCHIVE_NAME}"; then
+    if ! rclone lsf "${remote_dir}/" --include "${CCACHE_ARCHIVE_NAME}" 2>/dev/null | grep -qx "${CCACHE_ARCHIVE_NAME}"; then
         echo "[*] No warm ${CCACHE_ARCHIVE_NAME} on Google Drive yet (cold cache run)."
         return 0
     fi
@@ -572,7 +574,7 @@ save_ccache() {
 
     if [ -f "${CCACHE_DIR}/.restored_marker" ]; then
         local changed
-        changed="$(find "${CCACHE_DIR}" -type f -newer "${CCACHE_DIR}/.restored_marker" ! -name 'ccache.conf' ! -name '.restored_marker' -print -quit 2>/dev/null || true)"
+        changed="$(find "${CCACHE_DIR}" -type f -newer "${CCACHE_DIR}/.restored_marker" ! -name 'ccache.conf' ! -name '.restored_marker' ! -name 'stats*' ! -name '*.lock' -print -quit 2>/dev/null || true)"
         if [ -z "${changed}" ]; then
             echo "[*] ccache unchanged since Google Drive restore; skipping re-upload."
             return 0
@@ -584,7 +586,7 @@ save_ccache() {
         rm -rf "${WORKDIR}/out"
     fi
 
-    local tmp_tar="/tmp/${CCACHE_ARCHIVE_NAME}"
+    local tmp_tar="$(dirname "${CCACHE_DIR}")/${CCACHE_ARCHIVE_NAME}"
     rm -f "${tmp_tar}" "${CCACHE_DIR}/.restored_marker"
     echo "[*] Packing ccache (${size_mb} MiB) with zstd for Google Drive..."
     if tar -I "zstd -T0 -1" -cf "${tmp_tar}" -C "${CCACHE_DIR}" .; then
