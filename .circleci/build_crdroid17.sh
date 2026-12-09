@@ -117,13 +117,13 @@ prep() {
         fi
     fi
 
-    # Keep zram compact (4G) so compressed pages never starve kernel/runner RAM,
+    # Keep zram compact (3G) so compressed pages never starve kernel/runner RAM,
     # spilling cold compiler/Soong pages onto SSD swapfile.
-    echo "[*] Configuring 4G zram (p=100) + ${swap_gb}G SSD backup swap at ${swap_file} (avail=${avail_gb}G, p=10)..."
+    echo "[*] Configuring 3G zram (p=100) + ${swap_gb}G SSD backup swap at ${swap_file} (avail=${avail_gb}G, p=10)..."
     if sudo modprobe zram num_devices=1 2>/dev/null; then
-        ZDEV="$(sudo zramctl --find --size 4G --algorithm zstd 2>/dev/null \
-            || sudo zramctl --find --size 4G --algorithm lz4 2>/dev/null \
-            || sudo zramctl --find --size 4G 2>/dev/null || true)"
+        ZDEV="$(sudo zramctl --find --size 3G --algorithm zstd 2>/dev/null \
+            || sudo zramctl --find --size 3G --algorithm lz4 2>/dev/null \
+            || sudo zramctl --find --size 3G 2>/dev/null || true)"
         if [ -n "${ZDEV}" ]; then
             sudo mkswap "${ZDEV}" >/dev/null 2>&1 && sudo swapon -p 100 "${ZDEV}" 2>/dev/null || true
         fi
@@ -141,7 +141,7 @@ prep() {
             sudo rm -f "${swap_file}"
         done
     fi
-    sudo sysctl -w vm.swappiness=80 vm.page-cluster=0 >/dev/null 2>&1 || true
+    sudo sysctl -w vm.swappiness=80 vm.page-cluster=0 vm.vfs_cache_pressure=200 vm.min_free_kbytes=131072 >/dev/null 2>&1 || true
     swapon --show || true
     free -h
 
@@ -712,10 +712,23 @@ build_rom() {
     export SOONG_INCREMENTAL_ANALYSIS=false
     export NINJA_HIGHMEM_NUM_JOBS="${NINJA_HIGHMEM_NUM_JOBS:-1}"
     export GOGC=25
-    export GOMEMLIMIT=18GiB
+    export GOMEMLIMIT=16GiB
     if [ "${CLEAN_DEBUG_SYMBOLS}" = "true" ]; then
         export CLANG_DEFAULT_DEBUG_LEVEL=debug_level_0
     fi
+
+    # Keep GitHub Runner daemon responsive and protected from OOM / swap starvation.
+    for rpid in $(pgrep -f 'Runner\.(Listener|Worker)' 2>/dev/null || true); do
+        echo -900 | sudo tee "/proc/${rpid}/oom_score_adj" >/dev/null 2>&1 || true
+        sudo renice -n -10 -p "${rpid}" >/dev/null 2>&1 || true
+    done
+    sync
+    echo 1 | sudo tee /proc/sys/vm/drop_caches >/dev/null 2>&1 || true
+
+    # Lower CPU & disk priority of this build shell so all mka/Soong/Ninja children
+    # never starve the GitHub Runner worker or swap I/O (mka is a bash function).
+    renice -n 5 -p "$$" >/dev/null 2>&1 || true
+    ionice -c 2 -n 6 -p "$$" >/dev/null 2>&1 || true
 
     # 60s heartbeat records disk/RAM/swap headroom up to any failure or completion.
     df -h "${WORKDIR}" > "${ARTIFACTS_DIR}/disk-history.log" 2>/dev/null || true
