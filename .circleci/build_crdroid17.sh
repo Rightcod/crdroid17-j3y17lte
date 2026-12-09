@@ -8,7 +8,7 @@ META_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORKDIR="${WORKDIR:-${HOME}/crdroid-17.0}"
 ARTIFACTS_DIR="${ARTIFACTS_DIR:-${HOME}/artifacts}"
 BUILD_VARIANT="${BUILD_VARIANT:-userdebug}"
-BUILD_JOBS="${BUILD_JOBS:-3}"
+BUILD_JOBS="${BUILD_JOBS:-4}"
 SYNC_JOBS="${SYNC_JOBS:-6}"
 CLEAN_DEBUG_SYMBOLS="${CLEAN_DEBUG_SYMBOLS:-true}"
 
@@ -197,12 +197,19 @@ detect_active_toolchains() {
     DEFAULT_CLANG="$(awk -F'"' '/ClangDefaultVersion[[:space:]]*=/{print $2; exit}' "${WORKDIR}/build/soong/cc/config/global.go" 2>/dev/null || true)"
     RS_CLANG="$(awk -F'"' '/"RSClangVersion",[[:space:]]*"/{print $4; exit}' "${WORKDIR}/build/soong/cc/config/global.go" 2>/dev/null || echo "clang-3289846")"
     TARGET_REL="$(awk -F'=' '/^aosp_target_release=/{print $2; exit}' "${WORKDIR}/vendor/lineage/vars/aosp_target_release" 2>/dev/null || true)"
-    RELEASE_CLANGS="$(grep -hoE 'clang-r[0-9a-zA-Z]+' \
-        ${TARGET_REL:+"${WORKDIR}/vendor/lineage/release/flag_values/${TARGET_REL}/RELEASE_BUILD_CLANG_VERSION.textproto"} \
-        ${TARGET_REL:+"${WORKDIR}/build/release/flag_values/${TARGET_REL}/RELEASE_BUILD_CLANG_VERSION.textproto"} \
-        "${WORKDIR}/build/release/flag_values/trunk_staging/RELEASE_BUILD_CLANG_VERSION.textproto" \
-        "${WORKDIR}/vendor/lineage/release/flag_values"/*/RELEASE_BUILD_CLANG_VERSION.textproto \
-        2>/dev/null | sort -u | tr '\n' ' ' || true)"
+    RELEASE_CLANGS=""
+    if [ -n "${TARGET_REL}" ]; then
+        RELEASE_CLANGS="$(grep -hoE 'clang-r[0-9a-zA-Z]+' \
+            "${WORKDIR}/vendor/lineage/release/flag_values/${TARGET_REL}/RELEASE_BUILD_CLANG_VERSION.textproto" \
+            "${WORKDIR}/build/release/flag_values/${TARGET_REL}/RELEASE_BUILD_CLANG_VERSION.textproto" \
+            2>/dev/null | sort -u | tr '\n' ' ' || true)"
+    fi
+    if [ -z "${RELEASE_CLANGS// }" ]; then
+        RELEASE_CLANGS="$(grep -hoE 'clang-r[0-9a-zA-Z]+' \
+            "${WORKDIR}/build/release/flag_values/trunk_staging/RELEASE_BUILD_CLANG_VERSION.textproto" \
+            "${WORKDIR}/vendor/lineage/release/flag_values"/*/RELEASE_BUILD_CLANG_VERSION.textproto \
+            2>/dev/null | sort -u | tr '\n' ' ' || true)"
+    fi
     ACTIVE_RUST="$(awk -F'"' '/RustDefaultVersion[[:space:]]*=/{print $2; exit}' "${WORKDIR}/build/soong/rust/config/global.go" 2>/dev/null || true)"
     echo "[*] Active toolchains: target_release=[${TARGET_REL:-unknown}] clang=[${ACTIVE_CLANG} ${DEFAULT_CLANG} rs=${RS_CLANG} rel=(${RELEASE_CLANGS})], rust=[${ACTIVE_RUST}]"
 }
@@ -351,6 +358,11 @@ prune_heavy_media_payloads() {
             \( -name "*.mp4" -o -name "*.webm" -o -name "*.mkv" -o -name "*.avi" -o -name "*.yuv" -o -name "*.mov" -o -name "*.ts" -o -name "*.h264" -o -name "*.hevc" -o -name "*.vp9" -o -name "*.ivf" -o -name "*.flac" -o -name "*.wav" -o -name "*.mp3" -o -name "*.ogg" -o -name "*.bmp" -o -name "*.png" -o -name "*.jpg" -o -name "*.jpeg" -o -name "*.webp" -o -name "*.raw" \) \
             -exec truncate -s 0 {} + 2>/dev/null || true
     done
+    if [ -d "${WORKDIR}/cts" ]; then
+        find "${WORKDIR}/cts" -type f -size +256k \
+            \( -name "*.apk" -o -name "*.jar" -o -name "*.so" -o -name "*.a" -o -name "*.zip" -o -name "*.tar*" -o -name "*.gz" -o -name "*.xz" -o -name "*.bz2" -o -name "*.zst" -o -name "*.bin" -o -name "*.dat" -o -name "*.onnx" -o -name "*.tflite" -o -name "*.pb" -o -name "*.h5" -o -name "*.model" -o -name "*.trace" \) \
+            -exec truncate -s 0 {} + 2>/dev/null || true
+    fi
 }
 
 sync_tree() {
@@ -451,7 +463,7 @@ sync_tree() {
 
 GDRIVE_FOLDER="${GDRIVE_FOLDER:-crdroid17-j3y17lte}"
 CCACHE_ARCHIVE_NAME="${CCACHE_ARCHIVE_NAME:-ccache-arm64.tar.zst}"
-CCACHE_MAXSIZE="${CCACHE_MAXSIZE:-6.0G}"
+CCACHE_MAXSIZE="${CCACHE_MAXSIZE:-4.5G}"
 RCLONE_REMOTE=""
 
 setup_rclone() {
@@ -514,17 +526,17 @@ shrink_swapfile_for_ninja() {
     [ -f "${swap_file}" ] || return 0
     local cur_gb
     cur_gb="$(du -BG "${swap_file}" 2>/dev/null | awk '{gsub(/[^0-9]/,"",$1); print $1+0}' || echo 0)"
-    if [ "${cur_gb}" -le 4 ]; then
+    if [ "${cur_gb}" -le 2 ]; then
         return 0
     fi
-    echo "[*] Soong+Kati finished; shrinking SSD swapfile from ${cur_gb}G to 4G (+4G zram = 8G swap) to free SSD space for out/ + ccache..."
+    echo "[*] Soong+Kati finished; shrinking SSD swapfile from ${cur_gb}G to 2G (+4G zram = 6G swap) to free SSD space for out/ + ccache..."
     sudo swapoff "${swap_file}" 2>/dev/null || return 0
     sudo rm -f "${swap_file}"
     for method in fallocate dd; do
         if [ "${method}" = "fallocate" ]; then
-            sudo fallocate -l 4G "${swap_file}" 2>/dev/null || continue
+            sudo fallocate -l 2G "${swap_file}" 2>/dev/null || continue
         else
-            sudo dd if=/dev/zero of="${swap_file}" bs=1M count=4096 status=none 2>/dev/null || break
+            sudo dd if=/dev/zero of="${swap_file}" bs=1M count=2048 status=none 2>/dev/null || break
         fi
         if sudo chmod 600 "${swap_file}" && sudo mkswap "${swap_file}" >/dev/null 2>&1 && sudo swapon -p 10 "${swap_file}" 2>/dev/null; then
             break
