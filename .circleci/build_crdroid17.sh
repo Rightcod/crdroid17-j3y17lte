@@ -8,7 +8,7 @@ META_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORKDIR="${WORKDIR:-${HOME}/crdroid-17.0}"
 ARTIFACTS_DIR="${ARTIFACTS_DIR:-${HOME}/artifacts}"
 BUILD_VARIANT="${BUILD_VARIANT:-userdebug}"
-BUILD_JOBS="${BUILD_JOBS:-4}"
+BUILD_JOBS="${BUILD_JOBS:-3}"
 SYNC_JOBS="${SYNC_JOBS:-6}"
 CLEAN_DEBUG_SYMBOLS="${CLEAN_DEBUG_SYMBOLS:-true}"
 
@@ -88,6 +88,9 @@ prep() {
         /root/.cargo \
         "${HOME}/.rustup" \
         "${HOME}/.cargo" \
+        /usr/lib/llvm-* \
+        /usr/share/doc/* \
+        /usr/share/man/* \
         /root/.cache/* || true
 
     sudo swapoff -a 2>/dev/null || true
@@ -330,37 +333,52 @@ prune_prebuilts_bloat() {
     prune_unused_toolchains
 
     while IFS= read -r -d '' dir; do
-        find "${dir}" -type f -size +256k \
+        find "${dir}" -type f -size +16k \
             ! -name "Android.*" ! -name "*.bp" ! -name "*.mk" ! -name "*.json" \
             -exec truncate -s 0 {} + 2>/dev/null || true
-    done < <(find "${WORKDIR}/prebuilts" -maxdepth 4 -type d \( -iname "*darwin*" -o -iname "*windows*" \) -print0 2>/dev/null || true)
+    done < <(find "${WORKDIR}/prebuilts" -maxdepth 6 -type d \( -iname "*darwin*" -o -iname "*windows*" \) -print0 2>/dev/null || true)
 
     for extra in \
         "${WORKDIR}/prebuilts/remoteexecution-client" \
         "${WORKDIR}/prebuilts/android-emulator" \
         "${WORKDIR}/prebuilts/qemu-kernel" \
-        "${WORKDIR}/prebuilts/abi-dumps" \
         "${WORKDIR}/prebuilts/clang/kernel"; do
         [ -d "${extra}" ] || continue
-        find "${extra}" -type f -size +256k ! -name "Android.*" ! -name "*.bp" ! -name "*.mk" ! -name "*.json" \
+        find "${extra}" -type f -size +64k ! -name "Android.*" ! -name "*.bp" ! -name "*.mk" ! -name "*.json" \
+            -exec truncate -s 0 {} + 2>/dev/null || true
+    done
+
+    # SKIP_ABI_CHECKS=true never consumes .lsdump ABI snapshots (mostly <256 KB, ~4 GiB total).
+    if [ -d "${WORKDIR}/prebuilts/abi-dumps" ]; then
+        find "${WORKDIR}/prebuilts/abi-dumps" -type f -size +4k \
+            ! -name "Android.*" ! -name "*.bp" ! -name "*.mk" ! -name "*.json" \
+            -exec truncate -s 0 {} + 2>/dev/null || true
+    fi
+
+    # Robolectric android-all test JARs (~2.7 GiB) are never built by mka bacon.
+    for rdir in \
+        "${WORKDIR}/prebuilts/misc/common/robolectric" \
+        "${WORKDIR}/prebuilts/misc/common/robolectric-native-prebuilt"; do
+        [ -d "${rdir}" ] || continue
+        find "${rdir}" -type f -size +4k \( -name "*.jar" -o -name "*.so" -o -name "*.zip" -o -name "*.tar*" \) \
             -exec truncate -s 0 {} + 2>/dev/null || true
     done
 }
 
 prune_heavy_media_payloads() {
     if [ -d "${WORKDIR}/device/google" ]; then
-        find "${WORKDIR}/device/google" -type f -size +256k ! -name "Android.*" ! -name "*.bp" ! -name "*.mk" ! -name "*.json" \
+        find "${WORKDIR}/device/google" -type f -size +64k ! -name "Android.*" ! -name "*.bp" ! -name "*.mk" ! -name "*.json" \
             -exec truncate -s 0 {} + 2>/dev/null || true
     fi
-    for dir in "${WORKDIR}/cts" "${WORKDIR}/external/deqp"; do
-        [ -d "${dir}" ] || continue
-        find "${dir}" -type f -size +256k \
+    if [ -d "${WORKDIR}/external/deqp" ]; then
+        find "${WORKDIR}/external/deqp" -type f -size +256k \
             \( -name "*.mp4" -o -name "*.webm" -o -name "*.mkv" -o -name "*.avi" -o -name "*.yuv" -o -name "*.mov" -o -name "*.ts" -o -name "*.h264" -o -name "*.hevc" -o -name "*.vp9" -o -name "*.ivf" -o -name "*.flac" -o -name "*.wav" -o -name "*.mp3" -o -name "*.ogg" -o -name "*.bmp" -o -name "*.png" -o -name "*.jpg" -o -name "*.jpeg" -o -name "*.webp" -o -name "*.raw" \) \
             -exec truncate -s 0 {} + 2>/dev/null || true
-    done
+    fi
     if [ -d "${WORKDIR}/cts" ]; then
-        find "${WORKDIR}/cts" -type f -size +256k \
-            \( -name "*.apk" -o -name "*.jar" -o -name "*.so" -o -name "*.a" -o -name "*.zip" -o -name "*.tar*" -o -name "*.gz" -o -name "*.xz" -o -name "*.bz2" -o -name "*.zst" -o -name "*.bin" -o -name "*.dat" -o -name "*.onnx" -o -name "*.tflite" -o -name "*.pb" -o -name "*.h5" -o -name "*.model" -o -name "*.trace" \) \
+        find "${WORKDIR}/cts" -type f -size +8k \
+            \( -name "*.mp4" -o -name "*.webm" -o -name "*.mkv" -o -name "*.avi" -o -name "*.yuv" -o -name "*.mov" -o -name "*.ts" -o -name "*.h264" -o -name "*.hevc" -o -name "*.vp9" -o -name "*.ivf" -o -name "*.flac" -o -name "*.wav" -o -name "*.mp3" -o -name "*.ogg" -o -name "*.bmp" -o -name "*.png" -o -name "*.jpg" -o -name "*.jpeg" -o -name "*.webp" -o -name "*.raw" \
+               -o -name "*.apk" -o -name "*.jar" -o -name "*.so" -o -name "*.a" -o -name "*.zip" -o -name "*.tar*" -o -name "*.gz" -o -name "*.xz" -o -name "*.bz2" -o -name "*.zst" -o -name "*.bin" -o -name "*.dat" -o -name "*.onnx" -o -name "*.tflite" -o -name "*.pb" -o -name "*.h5" -o -name "*.model" -o -name "*.trace" \) \
             -exec truncate -s 0 {} + 2>/dev/null || true
     fi
 }
@@ -526,17 +544,17 @@ shrink_swapfile_for_ninja() {
     [ -f "${swap_file}" ] || return 0
     local cur_gb
     cur_gb="$(du -BG "${swap_file}" 2>/dev/null | awk '{gsub(/[^0-9]/,"",$1); print $1+0}' || echo 0)"
-    if [ "${cur_gb}" -le 2 ]; then
+    if [ "${cur_gb}" -le 3 ]; then
         return 0
     fi
-    echo "[*] Soong+Kati finished; shrinking SSD swapfile from ${cur_gb}G to 2G (+4G zram = 6G swap) to free SSD space for out/ + ccache..."
+    echo "[*] Soong+Kati finished; shrinking SSD swapfile from ${cur_gb}G to 3G (+3G zram = 6G swap) to free SSD space for out/ + ccache..."
     sudo swapoff "${swap_file}" 2>/dev/null || return 0
     sudo rm -f "${swap_file}"
     for method in fallocate dd; do
         if [ "${method}" = "fallocate" ]; then
-            sudo fallocate -l 2G "${swap_file}" 2>/dev/null || continue
+            sudo fallocate -l 3G "${swap_file}" 2>/dev/null || continue
         else
-            sudo dd if=/dev/zero of="${swap_file}" bs=1M count=2048 status=none 2>/dev/null || break
+            sudo dd if=/dev/zero of="${swap_file}" bs=1M count=3072 status=none 2>/dev/null || break
         fi
         if sudo chmod 600 "${swap_file}" && sudo mkswap "${swap_file}" >/dev/null 2>&1 && sudo swapon -p 10 "${swap_file}" 2>/dev/null; then
             break
@@ -730,14 +748,35 @@ build_rom() {
     renice -n 5 -p "$$" >/dev/null 2>&1 || true
     ionice -c 2 -n 6 -p "$$" >/dev/null 2>&1 || true
 
-    # 60s heartbeat records disk/RAM/swap headroom up to any failure or completion.
+    # 60s heartbeat records disk/RAM/swap headroom up to any failure or completion,
+    # and pushes compact live telemetry to Google Drive every 3 minutes.
+    local gdrive_live_ok=false
+    if setup_rclone >/dev/null 2>&1; then
+        gdrive_live_ok=true
+    fi
     df -h "${WORKDIR}" > "${ARTIFACTS_DIR}/disk-history.log" 2>/dev/null || true
     (
+        tick=0
         while true; do
             sleep 60
+            tick=$((tick + 1))
             line="[heartbeat $(date -u +%H:%M:%SZ)] $(df -h "${WORKDIR}" | awk 'NR==2{printf "disk_used=%s avail=%s (%s)", $3, $4, $5}') $(free -m | awk '/Mem:/{printf "mem_used=%sM avail=%sM ", $3, $7} /Swap:/{printf "swap_used=%sM/%sM", $3, $2}')"
             echo "${line}"
             echo "${line}" >> "${ARTIFACTS_DIR}/disk-history.log" 2>/dev/null || true
+            if [ "${gdrive_live_ok}" = "true" ] && [ $((tick % 3)) -eq 0 ]; then
+                {
+                    echo "Run #${GITHUB_RUN_NUMBER:-manual} (${GITHUB_SHA:-head}) @ $(date -u -Is)"
+                    df -h / "${WORKDIR}" 2>/dev/null || true
+                    free -m 2>/dev/null || true
+                    ccache -s 2>/dev/null | head -n 12 || true
+                    echo "=== last 8 heartbeats ==="
+                    tail -n 8 "${ARTIFACTS_DIR}/disk-history.log" 2>/dev/null || true
+                    echo "=== last 25 build.log lines ==="
+                    tail -n 25 "${ARTIFACTS_DIR}/build.log" 2>/dev/null || true
+                } > "${ARTIFACTS_DIR}/.live-status.tmp" 2>/dev/null || true
+                rclone copyto "${ARTIFACTS_DIR}/.live-status.tmp" \
+                    "${RCLONE_REMOTE}${GDRIVE_FOLDER}/live-status.txt" >/dev/null 2>&1 || true
+            fi
         done
     ) &
     HB_PID=$!
