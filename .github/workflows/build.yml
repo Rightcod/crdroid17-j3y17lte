@@ -16,7 +16,7 @@ on:
       build_jobs:
         description: "Parallel compile jobs (-j)"
         type: string
-        default: "3"
+        default: "4"
       clean_debug_symbols:
         description: "Disable clang debug symbols to save RAM/disk"
         type: boolean
@@ -35,7 +35,7 @@ jobs:
     timeout-minutes: 360
     env:
       BUILD_VARIANT: ${{ inputs.build_variant || 'userdebug' }}
-      BUILD_JOBS: ${{ inputs.build_jobs || '3' }}
+      BUILD_JOBS: ${{ inputs.build_jobs || '4' }}
       CLEAN_DEBUG_SYMBOLS: ${{ inputs.clean_debug_symbols == false && 'false' || 'true' }}
 
     steps:
@@ -76,7 +76,7 @@ jobs:
 
       - name: Build crDroid 17 (crdroid_j3y17lte arm64-only) and stage ZIP
         id: build_step
-        timeout-minutes: 312
+        timeout-minutes: 322
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RCLONE_CONF: ${{ secrets.RCLONE_CONF }}

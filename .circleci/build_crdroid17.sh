@@ -8,7 +8,7 @@ META_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORKDIR="${WORKDIR:-${HOME}/crdroid-17.0}"
 ARTIFACTS_DIR="${ARTIFACTS_DIR:-${HOME}/artifacts}"
 BUILD_VARIANT="${BUILD_VARIANT:-userdebug}"
-BUILD_JOBS="${BUILD_JOBS:-3}"
+BUILD_JOBS="${BUILD_JOBS:-4}"
 SYNC_JOBS="${SYNC_JOBS:-6}"
 CLEAN_DEBUG_SYMBOLS="${CLEAN_DEBUG_SYMBOLS:-true}"
 
@@ -204,8 +204,12 @@ detect_active_toolchains() {
     if [ -n "${TARGET_REL}" ]; then
         RELEASE_CLANGS="$(grep -hoE 'clang-r[0-9a-zA-Z]+' \
             "${WORKDIR}/vendor/lineage/release/flag_values/${TARGET_REL}/RELEASE_BUILD_CLANG_VERSION.textproto" \
-            "${WORKDIR}/build/release/flag_values/${TARGET_REL}/RELEASE_BUILD_CLANG_VERSION.textproto" \
             2>/dev/null | sort -u | tr '\n' ' ' || true)"
+        if [ -z "${RELEASE_CLANGS// }" ]; then
+            RELEASE_CLANGS="$(grep -hoE 'clang-r[0-9a-zA-Z]+' \
+                "${WORKDIR}/build/release/flag_values/${TARGET_REL}/RELEASE_BUILD_CLANG_VERSION.textproto" \
+                2>/dev/null | sort -u | tr '\n' ' ' || true)"
+        fi
     fi
     if [ -z "${RELEASE_CLANGS// }" ]; then
         RELEASE_CLANGS="$(grep -hoE 'clang-r[0-9a-zA-Z]+' \
@@ -363,6 +367,18 @@ prune_prebuilts_bloat() {
         find "${rdir}" -type f -size +4k \( -name "*.jar" -o -name "*.so" -o -name "*.zip" -o -name "*.tar*" \) \
             -exec truncate -s 0 {} + 2>/dev/null || true
     done
+
+    # arm64-only build never links non-arm64 VNDK snapshots (~900 MiB) or LLDB debugger (~350 MiB).
+    if [ -d "${WORKDIR}/prebuilts/vndk" ]; then
+        find "${WORKDIR}/prebuilts/vndk" -type f -size +4k \
+            \( -path "*/arm/*" -o -path "*/x86/*" -o -path "*/x86_64/*" -o -path "*/riscv64/*" \) \
+            ! -name "Android.*" ! -name "*.bp" ! -name "*.mk" ! -name "*.json" \
+            -exec truncate -s 0 {} + 2>/dev/null || true
+    fi
+    if [ -d "${WORKDIR}/prebuilts/clang/host/linux-x86" ]; then
+        find "${WORKDIR}/prebuilts/clang/host/linux-x86" -type f -size +1M \
+            \( -name "*lldb*" \) -exec truncate -s 0 {} + 2>/dev/null || true
+    fi
 }
 
 prune_heavy_media_payloads() {
@@ -370,9 +386,15 @@ prune_heavy_media_payloads() {
         find "${WORKDIR}/device/google" -type f -size +64k ! -name "Android.*" ! -name "*.bp" ! -name "*.mk" ! -name "*.json" \
             -exec truncate -s 0 {} + 2>/dev/null || true
     fi
-    if [ -d "${WORKDIR}/external/deqp" ]; then
-        find "${WORKDIR}/external/deqp" -type f -size +256k \
-            \( -name "*.mp4" -o -name "*.webm" -o -name "*.mkv" -o -name "*.avi" -o -name "*.yuv" -o -name "*.mov" -o -name "*.ts" -o -name "*.h264" -o -name "*.hevc" -o -name "*.vp9" -o -name "*.ivf" -o -name "*.flac" -o -name "*.wav" -o -name "*.mp3" -o -name "*.ogg" -o -name "*.bmp" -o -name "*.png" -o -name "*.jpg" -o -name "*.jpeg" -o -name "*.webp" -o -name "*.raw" \) \
+    for ddir in "${WORKDIR}/external/deqp" "${WORKDIR}/external/swiftshader/tests"; do
+        [ -d "${ddir}" ] || continue
+        find "${ddir}" -type f -size +16k ! -name "Android.*" ! -name "*.bp" ! -name "*.mk" ! -name "*.json" \
+            -exec truncate -s 0 {} + 2>/dev/null || true
+    done
+    if [ -d "${WORKDIR}/external/chromium-webview/prebuilt" ]; then
+        find "${WORKDIR}/external/chromium-webview/prebuilt" -type f -size +1M \
+            \( -path "*/arm/*" -o -path "*/x86/*" -o -path "*/x86_64/*" \) \
+            ! -name "Android.*" ! -name "*.bp" ! -name "*.mk" ! -name "*.json" \
             -exec truncate -s 0 {} + 2>/dev/null || true
     fi
     if [ -d "${WORKDIR}/cts" ]; then
@@ -541,13 +563,23 @@ EOF
 
 shrink_swapfile_for_ninja() {
     local swap_file="${SWAP_FILE:-/swapfile}"
+    # Keep Ninja graph & compilers in physical RAM instead of swapping out to SSD while RAM is free.
+    sudo sysctl -w vm.swappiness=10 vm.vfs_cache_pressure=50 >/dev/null 2>&1 || true
+
+    # Flush stale Soong pages out of zram so Ninja starts with clean swap/RAM headroom.
+    for zdev in /dev/zram*; do
+        [ -b "${zdev}" ] || continue
+        sudo swapoff "${zdev}" 2>/dev/null || true
+        sudo mkswap "${zdev}" >/dev/null 2>&1 && sudo swapon -p 100 "${zdev}" 2>/dev/null || true
+    done
+
     [ -f "${swap_file}" ] || return 0
     local cur_gb
     cur_gb="$(du -BG "${swap_file}" 2>/dev/null | awk '{gsub(/[^0-9]/,"",$1); print $1+0}' || echo 0)"
     if [ "${cur_gb}" -le 3 ]; then
         return 0
     fi
-    echo "[*] Soong+Kati finished; shrinking SSD swapfile from ${cur_gb}G to 3G (+3G zram = 6G swap) to free SSD space for out/ + ccache..."
+    echo "[*] Soong+Kati finished; shrinking SSD swapfile from ${cur_gb}G to 3G (+3G zram = 6G swap, swappiness=10)..."
     sudo swapoff "${swap_file}" 2>/dev/null || return 0
     sudo rm -f "${swap_file}"
     for method in fallocate dd; do
