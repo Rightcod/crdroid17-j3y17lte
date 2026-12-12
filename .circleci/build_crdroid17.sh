@@ -34,7 +34,7 @@ prep() {
         sleep 2
     done
     sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l dpkg --configure -a 2>/dev/null || true
-    for pkg in google-cloud-cli azure-cli google-chrome-stable firefox; do
+    for pkg in google-cloud-cli azure-cli google-chrome-stable firefox 'powershell*' 'mono-*' 'dotnet*' 'postgresql*' 'mysql-*' 'php*'; do
         if ! sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get purge -y "${pkg}" 2>/dev/null; then
             sudo rm -f "/var/lib/dpkg/info/${pkg}."* 2>/dev/null || true
             sudo dpkg --remove --force-remove-reinstreq "${pkg}" 2>/dev/null || true
@@ -43,12 +43,14 @@ prep() {
     sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get autoremove -y --purge 2>/dev/null || true
 
     echo "[*] Stopping heavy unused CI services..."
-    sudo systemctl stop docker docker.socket containerd 2>/dev/null || true
+    sudo systemctl stop docker docker.socket containerd postgresql mysql 2>/dev/null || true
     sudo docker system prune -af --volumes 2>/dev/null || true
     sudo rm -rf \
         /var/lib/docker/* \
         /var/lib/containerd/* \
         /var/lib/snapd/cache/* \
+        /var/lib/postgresql/* \
+        /var/lib/mysql/* \
         /usr/share/dotnet \
         /usr/share/swift \
         /usr/local/lib/android \
@@ -58,11 +60,23 @@ prep() {
         /opt/ghc \
         /opt/hostedtoolcache \
         /opt/pipx* \
+        /opt/microsoft \
+        /opt/mssql* \
+        /opt/runner-cache \
+        /opt/containerd \
+        /home/linuxbrew \
         /usr/lib/google-cloud-sdk \
         /usr/local/aws-cli \
         /usr/local/aws-sam-cli \
         /usr/local/julia* \
+        /usr/local/lib/heroku \
         /opt/google/chrome \
+        /usr/lib/firefox* \
+        /usr/lib/thunderbird* \
+        /usr/lib/postgresql \
+        /usr/lib/mono \
+        /usr/share/mysql* \
+        /usr/share/php* \
         "${HOME}/.pyenv" \
         "${HOME}/.nvm" \
         "${HOME}/.rbenv" \
@@ -91,6 +105,7 @@ prep() {
         /usr/lib/llvm-* \
         /usr/share/doc/* \
         /usr/share/man/* \
+        /var/cache/apt/archives/* \
         /root/.cache/* || true
 
     sudo swapoff -a 2>/dev/null || true
@@ -182,6 +197,7 @@ prep() {
     git lfs install || true
 
     show_disk "after-prep"
+    du -d 2 -h /usr /opt /var /home 2>/dev/null | sort -hr | head -n 20 || true
 }
 
 sync_batch() {
@@ -201,24 +217,83 @@ detect_active_toolchains() {
     RS_CLANG="$(awk -F'"' '/"RSClangVersion",[[:space:]]*"/{print $4; exit}' "${WORKDIR}/build/soong/cc/config/global.go" 2>/dev/null || echo "clang-3289846")"
     TARGET_REL="$(awk -F'=' '/^aosp_target_release=/{print $2; exit}' "${WORKDIR}/vendor/lineage/vars/aosp_target_release" 2>/dev/null || true)"
     RELEASE_CLANGS=""
-    if [ -n "${TARGET_REL}" ]; then
-        RELEASE_CLANGS="$(grep -hoE 'clang-r[0-9a-zA-Z]+' \
-            "${WORKDIR}/vendor/lineage/release/flag_values/${TARGET_REL}/RELEASE_BUILD_CLANG_VERSION.textproto" \
-            2>/dev/null | sort -u | tr '\n' ' ' || true)"
-        if [ -z "${RELEASE_CLANGS// }" ]; then
-            RELEASE_CLANGS="$(grep -hoE 'clang-r[0-9a-zA-Z]+' \
-                "${WORKDIR}/build/release/flag_values/${TARGET_REL}/RELEASE_BUILD_CLANG_VERSION.textproto" \
-                2>/dev/null | sort -u | tr '\n' ' ' || true)"
-        fi
-    fi
-    if [ -z "${RELEASE_CLANGS// }" ]; then
-        RELEASE_CLANGS="$(grep -hoE 'clang-r[0-9a-zA-Z]+' \
-            "${WORKDIR}/build/release/flag_values/trunk_staging/RELEASE_BUILD_CLANG_VERSION.textproto" \
-            "${WORKDIR}/vendor/lineage/release/flag_values"/*/RELEASE_BUILD_CLANG_VERSION.textproto \
-            2>/dev/null | sort -u | tr '\n' ' ' || true)"
-    fi
+    ENABLE_TOT_CRONET=""
+
+    eval "$(python3 - "${WORKDIR}" "${TARGET_REL}" << 'PY' || true
+import os, re, shlex, sys
+from pathlib import Path
+
+workdir = Path(sys.argv[1])
+target_rel = sys.argv[2].strip()
+
+cfg_roots = [workdir / "vendor" / "lineage" / "release", workdir / "build" / "release"]
+
+def find_chain(rel):
+    if not rel:
+        return []
+    seen = []
+    queue = [rel]
+    while queue:
+        cur = queue.pop(0)
+        if cur in seen:
+            continue
+        seen.append(cur)
+        for root in cfg_roots:
+            p = root / "release_configs" / f"{cur}.textproto"
+            if p.is_file():
+                for m in re.finditer(r'inherits:\s*"([^"]+)"', p.read_text(errors="ignore")):
+                    parent = m.group(1).strip()
+                    if parent and parent not in seen:
+                        queue.append(parent)
+    return seen
+
+def read_flag(chain, flag_name):
+    for rel in chain:
+        for root in cfg_roots:
+            p = root / "flag_values" / rel / f"{flag_name}.textproto"
+            if p.is_file():
+                return p.read_text(errors="ignore")
+    return ""
+
+chain = find_chain(target_rel)
+clang_txt = read_flag(chain, "RELEASE_BUILD_CLANG_VERSION")
+if not clang_txt and not target_rel:
+    clang_txt = read_flag(["trunk_staging"], "RELEASE_BUILD_CLANG_VERSION")
+rel_clangs = " ".join(sorted(set(re.findall(r"clang-r[0-9a-zA-Z]+", clang_txt))))
+
+cronet_txt = read_flag(chain, "RELEASE_ENABLE_TOT_CRONET")
+tot_cronet = ""
+if "bool_value: true" in cronet_txt:
+    tot_cronet = "true"
+elif cronet_txt:
+    tot_cronet = "false"
+elif chain:
+    # RELEASE_ENABLE_TOT_CRONET declaration defaults to false unless explicitly enabled in chain.
+    decl = workdir / "build" / "release" / "flag_declarations" / "RELEASE_ENABLE_TOT_CRONET.textproto"
+    if decl.is_file():
+        tot_cronet = "false"
+
+print(f"RELEASE_CLANGS={shlex.quote(rel_clangs)}")
+print(f"ENABLE_TOT_CRONET={shlex.quote(tot_cronet)}")
+print(f"REL_CHAIN={shlex.quote('->'.join(chain))}")
+PY
+)"
     ACTIVE_RUST="$(awk -F'"' '/RustDefaultVersion[[:space:]]*=/{print $2; exit}' "${WORKDIR}/build/soong/rust/config/global.go" 2>/dev/null || true)"
-    echo "[*] Active toolchains: target_release=[${TARGET_REL:-unknown}] clang=[${ACTIVE_CLANG} ${DEFAULT_CLANG} rs=${RS_CLANG} rel=(${RELEASE_CLANGS})], rust=[${ACTIVE_RUST}]"
+    echo "[*] Active toolchains: target_release=[${TARGET_REL:-unknown} (${REL_CHAIN:-direct})] clang=[${ACTIVE_CLANG} ${DEFAULT_CLANG} rs=${RS_CLANG} rel=(${RELEASE_CLANGS})], rust=[${ACTIVE_RUST}], tot_cronet=[${ENABLE_TOT_CRONET:-unknown}]"
+}
+
+truncate_payload_dir() {
+    local min_size="$1"
+    shift
+    local d
+    for d in "$@"; do
+        [ -d "${d}" ] || continue
+        find "${d}" -type f -size "${min_size}" \
+            ! -name "Android.*" ! -name "*.bp" ! -name "*.bp.auto" ! -name "*.mk" ! -name "*.json" \
+            ! -name "*.aconfig" ! -name "*.bzl" ! -name "BUILD*" ! -name "AndroidManifest.xml" \
+            ! -name "NOTICE*" ! -name "LICENSE*" ! -name "OWNERS" ! -name "TEST_MAPPING" ! -name "*.spdx*" \
+            -exec truncate -s 0 {} + 2>/dev/null || true
+    done
 }
 
 prune_unused_toolchains() {
@@ -238,20 +313,49 @@ prune_unused_toolchains() {
                 elif [ -n "${RELEASE_CLANGS}" ] && grep -qw "${b}" <<<"${RELEASE_CLANGS}"; then
                     keep=true
                 fi
-                [ "${keep}" = "true" ] && continue
-                echo "[*] Pruning unused clang toolchain ${b}..."
-                find "${d}" -type f -size +256k ! -name "Android.*" ! -name "*.bp" ! -name "*.mk" ! -name "*.json" \
-                    -exec truncate -s 0 {} + 2>/dev/null || true
+                if [ "${keep}" != "true" ]; then
+                    echo "[*] Pruning unused clang toolchain ${b}..."
+                    truncate_payload_dir "+64k" "${d}"
+                else
+                    # Keep compilers/linkers/sanitizers; strip unused IDE/bolt/debugger binaries & non-arm/arm64/x86_64 target runtimes.
+                    if [ -d "${d}/bin" ]; then
+                        find "${d}/bin" -type f \
+                            \( -name "clangd" -o -name "clang-check" -o -name "llvm-bolt" -o -name "dsymutil" \
+                               -o -name "llvm-dwp" -o -name "llvm-cfi-verify" -o -name "sancov" -o -name "llvm-ml" -o -name "*lldb*" \) \
+                            -exec truncate -s 0 {} + 2>/dev/null || true
+                    fi
+                    find "${d}" -type f -size +16k \
+                        \( -path "*/riscv64/*" -o -path "*/x86_64-w64-windows-gnu/*" \
+                           -o -path "*/platform_hwasan/*" -o -path "*/ndk_hwasan/*" \
+                           -o -path "*/android_libc++/platform/i386/*" -o -path "*/android_libc++/ndk/i386/*" \
+                           -o -path "*/android_libc++/platform_noexcept/i386/*" -o -path "*/runtimes_ndk_cxx/i386/*" \
+                           -o -path "*/lib/clang/*/lib/fuchsia*" -o -iname "*darwin*" -o -iname "*windows*" \) \
+                        ! -name "Android.*" ! -name "*.bp" ! -name "*.mk" ! -name "*.json" \
+                        -exec truncate -s 0 {} + 2>/dev/null || true
+                fi
             done
         fi
     fi
 
     if [ -n "${ACTIVE_RUST}" ] && [ -d "${WORKDIR}/prebuilts/rust/linux-x86/${ACTIVE_RUST}" ]; then
-        for d in "${WORKDIR}/prebuilts/rust/linux-x86"/[0-9]*; do
-            [ -d "${d}" ] || continue
-            [ "$(basename "${d}")" = "${ACTIVE_RUST}" ] && continue
-            find "${d}" -type f -size +256k ! -name "Android.*" ! -name "*.bp" ! -name "*.mk" ! -name "*.json" \
-                -exec truncate -s 0 {} + 2>/dev/null || true
+        for host_rust in "${WORKDIR}/prebuilts/rust/linux-x86" "${WORKDIR}/prebuilts/rust/linux-musl-x86"; do
+            [ -d "${host_rust}" ] || continue
+            for d in "${host_rust}"/[0-9]*; do
+                [ -d "${d}" ] || continue
+                if [ "$(basename "${d}")" != "${ACTIVE_RUST}" ]; then
+                    truncate_payload_dir "+64k" "${d}"
+                elif [ -d "${d}/lib/rustlib" ]; then
+                    for tdir in "${d}/lib/rustlib"/*; do
+                        [ -d "${tdir}" ] || continue
+                        case "$(basename "${tdir}")" in
+                            x86_64-unknown-linux-gnu|x86_64-unknown-linux-musl|aarch64-linux-android|armv7-linux-androideabi|etc|src)
+                                continue ;;
+                            *)
+                                truncate_payload_dir "+4k" "${tdir}" ;;
+                        esac
+                    done
+                fi
+            done
         done
     fi
 }
@@ -337,41 +441,41 @@ prune_prebuilts_bloat() {
     prune_unused_toolchains
 
     while IFS= read -r -d '' dir; do
-        find "${dir}" -type f -size +16k \
-            ! -name "Android.*" ! -name "*.bp" ! -name "*.mk" ! -name "*.json" \
-            -exec truncate -s 0 {} + 2>/dev/null || true
+        truncate_payload_dir "+16k" "${dir}"
     done < <(find "${WORKDIR}/prebuilts" -maxdepth 6 -type d \( -iname "*darwin*" -o -iname "*windows*" \) -print0 2>/dev/null || true)
 
-    for extra in \
+    truncate_payload_dir "+16k" \
         "${WORKDIR}/prebuilts/remoteexecution-client" \
         "${WORKDIR}/prebuilts/android-emulator" \
         "${WORKDIR}/prebuilts/qemu-kernel" \
-        "${WORKDIR}/prebuilts/clang/kernel"; do
-        [ -d "${extra}" ] || continue
-        find "${extra}" -type f -size +64k ! -name "Android.*" ! -name "*.bp" ! -name "*.mk" ! -name "*.json" \
-            -exec truncate -s 0 {} + 2>/dev/null || true
+        "${WORKDIR}/prebuilts/clang/kernel" \
+        "${WORKDIR}/prebuilts/cmdline-tools" \
+        "${WORKDIR}/prebuilts/gradle-plugin" \
+        "${WORKDIR}/prebuilts/bazel" \
+        "${WORKDIR}/prebuilts/asuite" \
+        "${WORKDIR}/prebuilts/build-tools/linux-arm64" \
+        "${WORKDIR}/prebuilts/gcc/linux-x86/x86" \
+        "${WORKDIR}/prebuilts/gcc/linux-x86/riscv64"
+
+    # Historical module_sdk snapshots without Android.bp (e.g. art/1..20) are unused when building from source.
+    for mod_dir in "${WORKDIR}/prebuilts/module_sdk"/*/[0-9]*; do
+        [ -d "${mod_dir}" ] || continue
+        if [ -f "${mod_dir}/Android.bp" ] || [ -f "${mod_dir}/Android.mk" ]; then
+            continue
+        fi
+        truncate_payload_dir "+8k" "${mod_dir}"
     done
 
     # SKIP_ABI_CHECKS=true never consumes .lsdump ABI snapshots (mostly <256 KB, ~4 GiB total).
-    if [ -d "${WORKDIR}/prebuilts/abi-dumps" ]; then
-        find "${WORKDIR}/prebuilts/abi-dumps" -type f -size +4k \
-            ! -name "Android.*" ! -name "*.bp" ! -name "*.mk" ! -name "*.json" \
-            -exec truncate -s 0 {} + 2>/dev/null || true
-    fi
-
-    # Robolectric android-all test JARs (~2.7 GiB) are never built by mka bacon.
-    for rdir in \
+    truncate_payload_dir "+4k" \
+        "${WORKDIR}/prebuilts/abi-dumps" \
         "${WORKDIR}/prebuilts/misc/common/robolectric" \
-        "${WORKDIR}/prebuilts/misc/common/robolectric-native-prebuilt"; do
-        [ -d "${rdir}" ] || continue
-        find "${rdir}" -type f -size +4k \( -name "*.jar" -o -name "*.so" -o -name "*.zip" -o -name "*.tar*" \) \
-            -exec truncate -s 0 {} + 2>/dev/null || true
-    done
+        "${WORKDIR}/prebuilts/misc/common/robolectric-native-prebuilt"
 
-    # arm64-only build never links non-arm64 VNDK snapshots (~900 MiB) or LLDB debugger (~350 MiB).
+    # Keep arm + arm64 VNDK snapshots (device defines TARGET_2ND_ARCH=arm compat shims); truncate x86/riscv64 only.
     if [ -d "${WORKDIR}/prebuilts/vndk" ]; then
         find "${WORKDIR}/prebuilts/vndk" -type f -size +4k \
-            \( -path "*/arm/*" -o -path "*/x86/*" -o -path "*/x86_64/*" -o -path "*/riscv64/*" \) \
+            \( -path "*/x86/*" -o -path "*/x86_64/*" -o -path "*/riscv64/*" \) \
             ! -name "Android.*" ! -name "*.bp" ! -name "*.mk" ! -name "*.json" \
             -exec truncate -s 0 {} + 2>/dev/null || true
     fi
@@ -382,25 +486,38 @@ prune_prebuilts_bloat() {
 }
 
 prune_heavy_media_payloads() {
-    if [ -d "${WORKDIR}/device/google" ]; then
-        find "${WORKDIR}/device/google" -type f -size +64k ! -name "Android.*" ! -name "*.bp" ! -name "*.mk" ! -name "*.json" \
-            -exec truncate -s 0 {} + 2>/dev/null || true
+    # Non-product test suites, OpenCL LLVM compiler, unused host SDKs, and Cuttlefish/emulator payloads.
+    truncate_payload_dir "+8k" \
+        "${WORKDIR}/cts" \
+        "${WORKDIR}/device/google" \
+        "${WORKDIR}/external/opencl" \
+        "${WORKDIR}/external/deqp" \
+        "${WORKDIR}/external/google-cloud-java" \
+        "${WORKDIR}/external/swiftshader/tests" \
+        "${WORKDIR}/external/robolectric" \
+        "${WORKDIR}/external/leakcanary2" \
+        "${WORKDIR}/external/aws-sdk-java-v2" \
+        "${WORKDIR}/external/sdv" \
+        "${WORKDIR}/external/autotest" \
+        "${WORKDIR}/external/wpt" \
+        "${WORKDIR}/external/v8/test" \
+        "${WORKDIR}/external/llvm/test" \
+        "${WORKDIR}/external/icu/icu4c/source/test" \
+        "${WORKDIR}/external/icu/icu4j/main/tests" \
+        "${WORKDIR}/external/angle/src/tests" \
+        "${WORKDIR}/external/skia/tests" \
+        "${WORKDIR}/test/mlts"
+
+    if [ "${ENABLE_TOT_CRONET:-}" = "true" ] && [ -d "${WORKDIR}/external/cronet/stable" ]; then
+        truncate_payload_dir "+8k" "${WORKDIR}/external/cronet/stable"
+    elif [ "${ENABLE_TOT_CRONET:-}" = "false" ] && [ -d "${WORKDIR}/external/cronet/tot" ]; then
+        truncate_payload_dir "+8k" "${WORKDIR}/external/cronet/tot"
     fi
-    for ddir in "${WORKDIR}/external/deqp" "${WORKDIR}/external/swiftshader/tests"; do
-        [ -d "${ddir}" ] || continue
-        find "${ddir}" -type f -size +16k ! -name "Android.*" ! -name "*.bp" ! -name "*.mk" ! -name "*.json" \
-            -exec truncate -s 0 {} + 2>/dev/null || true
-    done
+
     if [ -d "${WORKDIR}/external/chromium-webview/prebuilt" ]; then
         find "${WORKDIR}/external/chromium-webview/prebuilt" -type f -size +1M \
-            \( -path "*/arm/*" -o -path "*/x86/*" -o -path "*/x86_64/*" \) \
+            \( -path "*/x86/*" -o -path "*/x86_64/*" -o -path "*/riscv64/*" \) \
             ! -name "Android.*" ! -name "*.bp" ! -name "*.mk" ! -name "*.json" \
-            -exec truncate -s 0 {} + 2>/dev/null || true
-    fi
-    if [ -d "${WORKDIR}/cts" ]; then
-        find "${WORKDIR}/cts" -type f -size +8k \
-            \( -name "*.mp4" -o -name "*.webm" -o -name "*.mkv" -o -name "*.avi" -o -name "*.yuv" -o -name "*.mov" -o -name "*.ts" -o -name "*.h264" -o -name "*.hevc" -o -name "*.vp9" -o -name "*.ivf" -o -name "*.flac" -o -name "*.wav" -o -name "*.mp3" -o -name "*.ogg" -o -name "*.bmp" -o -name "*.png" -o -name "*.jpg" -o -name "*.jpeg" -o -name "*.webp" -o -name "*.raw" \
-               -o -name "*.apk" -o -name "*.jar" -o -name "*.so" -o -name "*.a" -o -name "*.zip" -o -name "*.tar*" -o -name "*.gz" -o -name "*.xz" -o -name "*.bz2" -o -name "*.zst" -o -name "*.bin" -o -name "*.dat" -o -name "*.onnx" -o -name "*.tflite" -o -name "*.pb" -o -name "*.h5" -o -name "*.model" -o -name "*.trace" \) \
             -exec truncate -s 0 {} + 2>/dev/null || true
     fi
 }
@@ -466,7 +583,7 @@ sync_tree() {
     prune_git_for_unpatched_repos
     show_disk "after-full-sync-before-patches"
 
-    echo "[*] Applying Android 17 / Linux 3.18 compatibility patches (with Blueprint 16GB RAM limit)..."
+    echo "[*] Applying Android 17 / Linux 3.18 compatibility patches (with Blueprint 10GB RAM limit)..."
     "${META_DIR}/patches/apply_patches.sh" "${WORKDIR}" --with-lowram-host
 
     if [ -f "${WORKDIR}/device/samsung/j3y17lte/crdroid_j3y17lte.mk" ] && \
@@ -499,6 +616,7 @@ sync_tree() {
     prune_heavy_media_payloads
 
     show_disk "after-prune"
+    du -d 2 -h "${WORKDIR}" 2>/dev/null | sort -hr | head -n 25 || true
 }
 
 GDRIVE_FOLDER="${GDRIVE_FOLDER:-crdroid17-j3y17lte}"
@@ -760,9 +878,9 @@ build_rom() {
     export SKIP_ABI_CHECKS=true
     export SOONG_NINJA=ninja
     export SOONG_INCREMENTAL_ANALYSIS=false
-    export NINJA_HIGHMEM_NUM_JOBS="${NINJA_HIGHMEM_NUM_JOBS:-1}"
+    export NINJA_HIGHMEM_NUM_JOBS="${NINJA_HIGHMEM_NUM_JOBS:-2}"
     export GOGC=25
-    export GOMEMLIMIT=16GiB
+    export GOMEMLIMIT=10GiB
     if [ "${CLEAN_DEBUG_SYMBOLS}" = "true" ]; then
         export CLANG_DEFAULT_DEBUG_LEVEL=debug_level_0
     fi
@@ -826,7 +944,9 @@ build_rom() {
         return 1
     fi
     cat "${ARTIFACTS_DIR}/breakfast.log" | tee -a "${ARTIFACTS_DIR}/build.log"
-    echo "[*] Phase 1: generating Soong/Kati ninja graph for crdroid_j3y17lte-${BUILD_VARIANT} (--skip-ninja)..." | tee -a "${ARTIFACTS_DIR}/build.log"
+    # Keep Soong's Go heap in physical RAM/zram during Phase 1 instead of thrashing 10+ GiB on SSD swap.
+    sudo sysctl -w vm.swappiness=20 vm.page-cluster=0 vm.vfs_cache_pressure=100 >/dev/null 2>&1 || true
+    echo "[*] Phase 1: generating Soong/Kati ninja graph for crdroid_j3y17lte-${BUILD_VARIANT} (--skip-ninja, GOMEMLIMIT=${GOMEMLIMIT})..." | tee -a "${ARTIFACTS_DIR}/build.log"
     mka --skip-ninja bacon 2>&1 | tee -a "${ARTIFACTS_DIR}/build.log"
     local soong_rc="${PIPESTATUS[0]}"
     if [ "${soong_rc}" -ne 0 ]; then
