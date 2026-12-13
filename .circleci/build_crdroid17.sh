@@ -337,27 +337,31 @@ prune_unused_toolchains() {
         fi
     fi
 
-    if [ -n "${ACTIVE_RUST}" ] && [ -d "${WORKDIR}/prebuilts/rust/linux-x86/${ACTIVE_RUST}" ]; then
-        for host_rust in "${WORKDIR}/prebuilts/rust/linux-x86" "${WORKDIR}/prebuilts/rust/linux-musl-x86"; do
-            [ -d "${host_rust}" ] || continue
-            for d in "${host_rust}"/[0-9]*; do
-                [ -d "${d}" ] || continue
-                if [ "$(basename "${d}")" != "${ACTIVE_RUST}" ]; then
-                    truncate_payload_dir "+64k" "${d}"
-                elif [ -d "${d}/lib/rustlib" ]; then
-                    for tdir in "${d}/lib/rustlib"/*; do
-                        [ -d "${tdir}" ] || continue
-                        case "$(basename "${tdir}")" in
-                            x86_64-unknown-linux-gnu|x86_64-unknown-linux-musl|aarch64-linux-android|armv7-linux-androideabi|etc|src)
-                                continue ;;
-                            *)
-                                truncate_payload_dir "+4k" "${tdir}" ;;
-                        esac
-                    done
-                fi
+    for rust_root in "${WORKDIR}/prebuilts/rust" "${WORKDIR}/prebuilts/rust-toolchain"; do
+        [ -d "${rust_root}" ] || continue
+        if [ -n "${ACTIVE_RUST}" ] && [ -d "${rust_root}/linux-x86/${ACTIVE_RUST}" ]; then
+            for host_rust in "${rust_root}/linux-x86" "${rust_root}/linux-musl-x86"; do
+                [ -d "${host_rust}" ] || continue
+                for d in "${host_rust}"/[0-9]*; do
+                    [ -d "${d}" ] || continue
+                    if [ "$(basename "${d}")" != "${ACTIVE_RUST}" ]; then
+                        truncate_payload_dir "+4k" "${d}"
+                    fi
+                done
             done
-        done
-    fi
+        fi
+        while IFS= read -r -d '' rlib_dir; do
+            for tdir in "${rlib_dir}"/*; do
+                [ -d "${tdir}" ] || continue
+                case "$(basename "${tdir}")" in
+                    x86_64-unknown-linux-gnu|x86_64-unknown-linux-musl|aarch64-linux-android|armv7-linux-androideabi|etc|src)
+                        continue ;;
+                    *)
+                        truncate_payload_dir "+4k" "${tdir}" ;;
+                esac
+            done
+        done < <(find "${rust_root}" -maxdepth 5 -type d -name "rustlib" -print0 2>/dev/null || true)
+    done
 }
 
 prune_git_for_unpatched_repos() {
@@ -450,10 +454,10 @@ prune_prebuilts_bloat() {
         "${WORKDIR}/prebuilts/qemu-kernel" \
         "${WORKDIR}/prebuilts/clang/kernel" \
         "${WORKDIR}/prebuilts/cmdline-tools" \
-        "${WORKDIR}/prebuilts/gradle-plugin" \
         "${WORKDIR}/prebuilts/bazel" \
         "${WORKDIR}/prebuilts/asuite" \
         "${WORKDIR}/prebuilts/build-tools/linux-arm64" \
+        "${WORKDIR}/prebuilts/rust-toolchain/linux-arm64" \
         "${WORKDIR}/prebuilts/gcc/linux-x86/x86" \
         "${WORKDIR}/prebuilts/gcc/linux-x86/riscv64"
 
@@ -486,13 +490,18 @@ prune_prebuilts_bloat() {
 }
 
 prune_heavy_media_payloads() {
-    # Non-product test suites, OpenCL LLVM compiler, unused host SDKs, and Cuttlefish/emulator payloads.
-    truncate_payload_dir "+8k" \
+    # Non-product test suites, GKI kernel prebuilts, OpenCL LLVM compiler, unused host SDKs, and Cuttlefish payloads.
+    truncate_payload_dir "+512c" \
         "${WORKDIR}/cts" \
-        "${WORKDIR}/device/google" \
         "${WORKDIR}/external/opencl" \
         "${WORKDIR}/external/deqp" \
         "${WORKDIR}/external/google-cloud-java" \
+        "${WORKDIR}/kernel/prebuilts" \
+        "${WORKDIR}/tools/dexter/testdata" \
+        "${WORKDIR}/tools/deviceinfra/prebuilts"
+
+    truncate_payload_dir "+8k" \
+        "${WORKDIR}/device/google" \
         "${WORKDIR}/external/swiftshader/tests" \
         "${WORKDIR}/external/robolectric" \
         "${WORKDIR}/external/leakcanary2" \
@@ -509,9 +518,9 @@ prune_heavy_media_payloads() {
         "${WORKDIR}/test/mlts"
 
     if [ "${ENABLE_TOT_CRONET:-}" = "true" ] && [ -d "${WORKDIR}/external/cronet/stable" ]; then
-        truncate_payload_dir "+8k" "${WORKDIR}/external/cronet/stable"
+        truncate_payload_dir "+512c" "${WORKDIR}/external/cronet/stable"
     elif [ "${ENABLE_TOT_CRONET:-}" = "false" ] && [ -d "${WORKDIR}/external/cronet/tot" ]; then
-        truncate_payload_dir "+8k" "${WORKDIR}/external/cronet/tot"
+        truncate_payload_dir "+512c" "${WORKDIR}/external/cronet/tot"
     fi
 
     if [ -d "${WORKDIR}/external/chromium-webview/prebuilt" ]; then
@@ -554,8 +563,8 @@ sync_tree() {
     sync_batch "build-metadata" "${meta_repos[@]}"
     detect_active_toolchains
 
-    mapfile -t PREBUILT_HEAVY < <(grep -E '^prebuilts/(clang|rust)(/|$)' <<<"${ALL_PROJECTS}" || true)
-    mapfile -t PREBUILT_OTHER < <(grep '^prebuilts/' <<<"${ALL_PROJECTS}" | grep -vE '^prebuilts/(clang|rust)(/|$)' || true)
+    mapfile -t PREBUILT_HEAVY < <(grep -E '^prebuilts/(clang|rust|rust-toolchain)(/|$)' <<<"${ALL_PROJECTS}" || true)
+    mapfile -t PREBUILT_OTHER < <(grep '^prebuilts/' <<<"${ALL_PROJECTS}" | grep -vE '^prebuilts/(clang|rust|rust-toolchain)(/|$)' || true)
     mapfile -t SRC_CTS_EXT_DEV < <(grep -E '^(cts|external|device)(/|$)' <<<"${ALL_PROJECTS}" || true)
     mapfile -t SRC_FW_SYS_ART < <(grep -E '^(frameworks|system|art|bionic|bootable|build|dalvik|libcore|libnativehelper)(/|$)' <<<"${ALL_PROJECTS}" | grep -vE '^(build/soong|build/release)$' || true)
     mapfile -t SRC_REST < <(grep -vE '^(prebuilts|cts|external|device|frameworks|system|art|bionic|bootable|build|dalvik|libcore|libnativehelper|vendor/lineage)(/|$)' <<<"${ALL_PROJECTS}" || true)
@@ -617,6 +626,8 @@ sync_tree() {
 
     show_disk "after-prune"
     du -d 2 -h "${WORKDIR}" 2>/dev/null | sort -hr | head -n 25 || true
+    [ -d "${WORKDIR}/prebuilts/rust-toolchain" ] && du -d 2 -h "${WORKDIR}/prebuilts/rust-toolchain" 2>/dev/null | sort -hr | head -n 12 || true
+    du -d 2 -h /usr /opt /var 2>/dev/null | sort -hr | head -n 12 || true
 }
 
 GDRIVE_FOLDER="${GDRIVE_FOLDER:-crdroid17-j3y17lte}"
