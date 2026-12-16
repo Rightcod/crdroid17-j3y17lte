@@ -34,7 +34,7 @@ prep() {
         sleep 2
     done
     sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l dpkg --configure -a 2>/dev/null || true
-    for pkg in google-cloud-cli azure-cli google-chrome-stable firefox 'powershell*' 'mono-*' 'dotnet*' 'postgresql*' 'mysql-*' 'php*'; do
+    for pkg in google-cloud-cli azure-cli google-chrome-stable firefox; do
         if ! sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get purge -y "${pkg}" 2>/dev/null; then
             sudo rm -f "/var/lib/dpkg/info/${pkg}."* 2>/dev/null || true
             sudo dpkg --remove --force-remove-reinstreq "${pkg}" 2>/dev/null || true
@@ -43,14 +43,12 @@ prep() {
     sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get autoremove -y --purge 2>/dev/null || true
 
     echo "[*] Stopping heavy unused CI services..."
-    sudo systemctl stop docker docker.socket containerd postgresql mysql 2>/dev/null || true
+    sudo systemctl stop docker docker.socket containerd 2>/dev/null || true
     sudo docker system prune -af --volumes 2>/dev/null || true
     sudo rm -rf \
         /var/lib/docker/* \
         /var/lib/containerd/* \
         /var/lib/snapd/cache/* \
-        /var/lib/postgresql/* \
-        /var/lib/mysql/* \
         /usr/share/dotnet \
         /usr/share/swift \
         /usr/local/lib/android \
@@ -60,23 +58,11 @@ prep() {
         /opt/ghc \
         /opt/hostedtoolcache \
         /opt/pipx* \
-        /opt/microsoft \
-        /opt/mssql* \
-        /opt/runner-cache \
-        /opt/containerd \
-        /home/linuxbrew \
         /usr/lib/google-cloud-sdk \
         /usr/local/aws-cli \
         /usr/local/aws-sam-cli \
         /usr/local/julia* \
-        /usr/local/lib/heroku \
         /opt/google/chrome \
-        /usr/lib/firefox* \
-        /usr/lib/thunderbird* \
-        /usr/lib/postgresql \
-        /usr/lib/mono \
-        /usr/share/mysql* \
-        /usr/share/php* \
         "${HOME}/.pyenv" \
         "${HOME}/.nvm" \
         "${HOME}/.rbenv" \
@@ -105,7 +91,6 @@ prep() {
         /usr/lib/llvm-* \
         /usr/share/doc/* \
         /usr/share/man/* \
-        /var/cache/apt/archives/* \
         /root/.cache/* || true
 
     sudo swapoff -a 2>/dev/null || true
@@ -198,6 +183,9 @@ prep() {
 
     show_disk "after-prep"
     du -d 2 -h /usr /opt /var /home 2>/dev/null | sort -hr | head -n 20 || true
+    if setup_rclone; then
+        rclone lsf "${RCLONE_REMOTE}${GDRIVE_FOLDER}/" --max-depth 1 2>&1 || echo "[!] Google Drive check failed (actions/cache fallback remains active)."
+    fi
 }
 
 sync_batch() {
@@ -453,8 +441,6 @@ prune_prebuilts_bloat() {
         "${WORKDIR}/prebuilts/android-emulator" \
         "${WORKDIR}/prebuilts/qemu-kernel" \
         "${WORKDIR}/prebuilts/clang/kernel" \
-        "${WORKDIR}/prebuilts/cmdline-tools" \
-        "${WORKDIR}/prebuilts/bazel" \
         "${WORKDIR}/prebuilts/asuite" \
         "${WORKDIR}/prebuilts/build-tools/linux-arm64" \
         "${WORKDIR}/prebuilts/rust-toolchain/linux-arm64" \
@@ -490,15 +476,27 @@ prune_prebuilts_bloat() {
 }
 
 prune_heavy_media_payloads() {
-    # Non-product test suites, GKI kernel prebuilts, OpenCL LLVM compiler, unused host SDKs, and Cuttlefish payloads.
+    # Non-product test suites, OpenCL LLVM compiler, unused host SDKs, and Cuttlefish payloads.
     truncate_payload_dir "+512c" \
         "${WORKDIR}/cts" \
         "${WORKDIR}/external/opencl" \
         "${WORKDIR}/external/deqp" \
         "${WORKDIR}/external/google-cloud-java" \
-        "${WORKDIR}/kernel/prebuilts" \
         "${WORKDIR}/tools/dexter/testdata" \
         "${WORKDIR}/tools/deviceinfra/prebuilts"
+
+    # Preserve arm64 6.6/6.12/mainline GKI kernels used by com.android.virt (Microdroid APEX);
+    # prune x86/x86_64/6.1/trusty emulator kernel payloads cleanly.
+    if [ -d "${WORKDIR}/kernel/prebuilts" ]; then
+        truncate_payload_dir "+512c" \
+            "${WORKDIR}/kernel/prebuilts/6.1" \
+            "${WORKDIR}/kernel/prebuilts/common-modules/virtual-device/6.1" \
+            "${WORKDIR}/kernel/prebuilts/common-modules/trusty"
+        find "${WORKDIR}/kernel/prebuilts" -type f -size +512c \
+            \( -path "*/x86/*" -o -path "*/x86_64/*" -o -path "*/x86-64/*" \) \
+            ! -name "Android.*" ! -name "*.bp" ! -name "*.mk" ! -name "*.json" \
+            -exec truncate -s 0 {} + 2>/dev/null || true
+    fi
 
     truncate_payload_dir "+8k" \
         "${WORKDIR}/device/google" \
@@ -732,7 +730,12 @@ restore_ccache() {
     local remote_path="${remote_dir}/${CCACHE_ARCHIVE_NAME}"
     local tmp_tar="$(dirname "${CCACHE_DIR}")/${CCACHE_ARCHIVE_NAME}"
 
-    if ! rclone lsf "${remote_dir}/" --include "${CCACHE_ARCHIVE_NAME}" 2>/dev/null | grep -qx "${CCACHE_ARCHIVE_NAME}"; then
+    local lsf_out
+    if ! lsf_out="$(rclone lsf "${remote_dir}/" --include "${CCACHE_ARCHIVE_NAME}" 2>&1)"; then
+        echo "[!] Google Drive rclone lsf failed: ${lsf_out}"
+        return 0
+    fi
+    if ! grep -qx "${CCACHE_ARCHIVE_NAME}" <<<"${lsf_out}"; then
         echo "[*] No warm ${CCACHE_ARCHIVE_NAME} on Google Drive yet (cold cache run)."
         return 0
     fi

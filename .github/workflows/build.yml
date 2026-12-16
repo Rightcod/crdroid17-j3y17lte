@@ -67,12 +67,22 @@ jobs:
           echo "SWAP_FILE=/swapfile" >> "${GITHUB_ENV}"
 
       - name: Prepare VM, reclaim disk bloat, configure zram/swap, install deps
+        env:
+          RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
         run: |
           chmod +x .circleci/build_crdroid17.sh patches/apply_patches.sh sync_and_build.sh
           .circleci/build_crdroid17.sh prep
 
       - name: Shallow sync crDroid 17.0, apply 3.18 patches, extract blobs, prune .repo
         run: .circleci/build_crdroid17.sh sync
+
+      - name: Restore ccache fallback (GitHub Actions cache)
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-crdroid17-j3y17lte-${{ github.run_id }}
+          restore-keys: |
+            ccache-crdroid17-j3y17lte-
 
       - name: Build crDroid 17 (crdroid_j3y17lte arm64-only) and stage ZIP
         id: build_step
@@ -89,6 +99,13 @@ jobs:
           RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
           BUILD_OUTCOME: ${{ steps.build_step.outcome }}
         run: .circleci/build_crdroid17.sh collect
+
+      - name: Save ccache fallback (GitHub Actions cache)
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-crdroid17-j3y17lte-${{ github.run_id }}
 
       - name: Upload build artifacts and logs
         if: always()
