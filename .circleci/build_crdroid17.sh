@@ -476,9 +476,11 @@ prune_prebuilts_bloat() {
 }
 
 prune_heavy_media_payloads() {
-    # Non-product test suites, OpenCL LLVM compiler, unused host SDKs, and Cuttlefish payloads.
+    # Non-product test suites (preserve cts/libs such as jsonlib used by protologtool), OpenCL, and Cuttlefish payloads.
     truncate_payload_dir "+512c" \
-        "${WORKDIR}/cts" \
+        "${WORKDIR}/cts/hostsidetests" \
+        "${WORKDIR}/cts/tests" \
+        "${WORKDIR}/cts/apps" \
         "${WORKDIR}/external/opencl" \
         "${WORKDIR}/external/deqp" \
         "${WORKDIR}/external/google-cloud-java" \
