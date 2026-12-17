@@ -51,6 +51,7 @@ jobs:
           mnt_dev="$(stat -c '%d' /mnt 2>/dev/null || echo "${root_dev}")"
           if [ "${root_dev}" != "${mnt_dev}" ]; then
             mnt_total="$(df -BG --output=size /mnt | awk 'NR==2{gsub(/[^0-9]/,"",$1); print $1+0}')"
+            mnt_avail="$(df -BG --output=avail /mnt | awk 'NR==2{gsub(/[^0-9]/,"",$1); print $1+0}')"
             root_total="$(df -BG --output=size / | awk 'NR==2{gsub(/[^0-9]/,"",$1); print $1+0}')"
             if [ "${mnt_total}" -ge "${root_total}" ]; then
               sudo mkdir -p /mnt/crdroid-17.0 /mnt/.ccache
@@ -58,6 +59,13 @@ jobs:
               echo "WORKDIR=/mnt/crdroid-17.0" >> "${GITHUB_ENV}"
               echo "CCACHE_DIR=/mnt/.ccache" >> "${GITHUB_ENV}"
               echo "SWAP_FILE=/swapfile" >> "${GITHUB_ENV}"
+              exit 0
+            elif [ "${mnt_avail}" -ge 25 ]; then
+              sudo mkdir -p /mnt/.ccache
+              sudo chown -R "$(id -u):$(id -g)" /mnt/.ccache
+              echo "WORKDIR=${{ runner.temp }}/crdroid-17.0" >> "${GITHUB_ENV}"
+              echo "CCACHE_DIR=/mnt/.ccache" >> "${GITHUB_ENV}"
+              echo "SWAP_FILE=/mnt/swapfile" >> "${GITHUB_ENV}"
               exit 0
             fi
           fi

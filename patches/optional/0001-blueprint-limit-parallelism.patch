@@ -17,10 +17,10 @@ index e5f6862..527bd08 100644
  // invoked from Ninja
  func RunBlueprint(args Args, stopBefore StopBefore, ctx *blueprint.Context, config interface{}) ([]string, error) {
 -	runtime.GOMAXPROCS(runtime.NumCPU())
-+	// Keep Go within ~10 GiB on 16 GiB CI hosts so Soong runs GC in physical RAM
++	// Keep Go within ~9 GiB on 16 GiB CI hosts so Soong runs GC in physical RAM
 +	// rather than spilling 10+ GiB of Go heap into SSD swap.
 +	runtime.GOMAXPROCS(3)
-+	debug.SetMemoryLimit(10 << 30)
++	debug.SetMemoryLimit(9 << 30)
  
  	if args.NoGC {
  		debug.SetGCPercent(-1)

@@ -120,13 +120,12 @@ prep() {
         fi
     fi
 
-    # Keep zram compact (3G) so compressed pages never starve kernel/runner RAM,
-    # spilling cold compiler/Soong pages onto SSD swapfile.
-    echo "[*] Configuring 3G zram (p=100) + ${swap_gb}G SSD backup swap at ${swap_file} (avail=${avail_gb}G, p=10)..."
+    # Give zram 5G headroom (~1.7G RAM compressed) so Soong rarely hits SSD/cow-root swap.
+    echo "[*] Configuring 5G zram (p=100) + ${swap_gb}G SSD backup swap at ${swap_file} (avail=${avail_gb}G, p=10)..."
     if sudo modprobe zram num_devices=1 2>/dev/null; then
-        ZDEV="$(sudo zramctl --find --size 3G --algorithm zstd 2>/dev/null \
-            || sudo zramctl --find --size 3G --algorithm lz4 2>/dev/null \
-            || sudo zramctl --find --size 3G 2>/dev/null || true)"
+        ZDEV="$(sudo zramctl --find --size 5G --algorithm zstd 2>/dev/null \
+            || sudo zramctl --find --size 5G --algorithm lz4 2>/dev/null \
+            || sudo zramctl --find --size 5G 2>/dev/null || true)"
         if [ -n "${ZDEV}" ]; then
             sudo mkswap "${ZDEV}" >/dev/null 2>&1 && sudo swapon -p 100 "${ZDEV}" 2>/dev/null || true
         fi
@@ -144,7 +143,7 @@ prep() {
             sudo rm -f "${swap_file}"
         done
     fi
-    sudo sysctl -w vm.swappiness=80 vm.page-cluster=0 vm.vfs_cache_pressure=200 vm.min_free_kbytes=131072 >/dev/null 2>&1 || true
+    sudo sysctl -w vm.swappiness=80 vm.page-cluster=0 vm.vfs_cache_pressure=200 vm.min_free_kbytes=196608 >/dev/null 2>&1 || true
     swapon --show || true
     free -h
 
@@ -708,7 +707,7 @@ shrink_swapfile_for_ninja() {
     if [ "${cur_gb}" -le 3 ]; then
         return 0
     fi
-    echo "[*] Soong+Kati finished; shrinking SSD swapfile from ${cur_gb}G to 3G (+3G zram = 6G swap, swappiness=10)..."
+    echo "[*] Soong+Kati finished; shrinking SSD swapfile from ${cur_gb}G to 3G (+5G zram = 8G swap, swappiness=10)..."
     sudo swapoff "${swap_file}" 2>/dev/null || return 0
     sudo rm -f "${swap_file}"
     for method in fallocate dd; do
@@ -727,6 +726,13 @@ shrink_swapfile_for_ninja() {
 }
 
 restore_ccache() {
+    local pre_mb
+    pre_mb="$(du -sm "${CCACHE_DIR}" 2>/dev/null | awk '{print $1+0}' || echo 0)"
+    if [ "${pre_mb}" -ge 512 ]; then
+        setup_ccache
+        echo "[+] Using pre-restored ccache (${pre_mb} MiB from GitHub Actions cache); skipping duplicate GDrive pull."
+        return 0
+    fi
     setup_rclone || return 0
     local remote_dir="${RCLONE_REMOTE}${GDRIVE_FOLDER}"
     local remote_path="${remote_dir}/${CCACHE_ARCHIVE_NAME}"
@@ -896,7 +902,7 @@ build_rom() {
     export SOONG_INCREMENTAL_ANALYSIS=false
     export NINJA_HIGHMEM_NUM_JOBS="${NINJA_HIGHMEM_NUM_JOBS:-2}"
     export GOGC=25
-    export GOMEMLIMIT=10GiB
+    export GOMEMLIMIT=9GiB
     if [ "${CLEAN_DEBUG_SYMBOLS}" = "true" ]; then
         export CLANG_DEFAULT_DEBUG_LEVEL=debug_level_0
     fi
@@ -905,14 +911,16 @@ build_rom() {
     for rpid in $(pgrep -f 'Runner\.(Listener|Worker)' 2>/dev/null || true); do
         echo -900 | sudo tee "/proc/${rpid}/oom_score_adj" >/dev/null 2>&1 || true
         sudo renice -n -10 -p "${rpid}" >/dev/null 2>&1 || true
+        sudo ionice -c 1 -n 0 -p "${rpid}" >/dev/null 2>&1 || true
     done
     sync
     echo 1 | sudo tee /proc/sys/vm/drop_caches >/dev/null 2>&1 || true
 
-    # Lower CPU & disk priority of this build shell so all mka/Soong/Ninja children
+    # Lower CPU, disk & OOM priority of this build shell so all mka/Soong/Ninja children
     # never starve the GitHub Runner worker or swap I/O (mka is a bash function).
-    renice -n 5 -p "$$" >/dev/null 2>&1 || true
-    ionice -c 2 -n 6 -p "$$" >/dev/null 2>&1 || true
+    echo 300 | sudo tee "/proc/$$/oom_score_adj" >/dev/null 2>&1 || true
+    renice -n 10 -p "$$" >/dev/null 2>&1 || true
+    ionice -c 2 -n 7 -p "$$" >/dev/null 2>&1 || true
 
     # 60s heartbeat records disk/RAM/swap headroom up to any failure or completion,
     # and pushes compact live telemetry to Google Drive every 3 minutes.
