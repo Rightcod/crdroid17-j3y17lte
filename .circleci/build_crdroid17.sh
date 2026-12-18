@@ -546,10 +546,9 @@ import os, re, sys
 top, product_mk = sys.argv[1], sys.argv[2]
 cand_prefixes = (
     "cts/tests/", "cts/hostsidetests/", "cts/apps/", "cts/suite/",
-    "device/google/", "external/deqp/", "external/robolectric/",
+    "device/google/", "external/deqp/",
     "external/autotest/", "external/wpt/", "test/mlts/",
     "test/vts/", "test/vts-testcase/", "prebuilts/abi-dumps/",
-    "prebuilts/misc/common/robolectric/",
 )
 
 def get_group(rel_p):
