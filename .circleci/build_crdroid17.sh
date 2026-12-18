@@ -560,7 +560,7 @@ def get_group(rel_p):
             return pfx
     return None
 
-comment_re = re.compile(r"//.*?$|/\*.*?\*/", re.M | re.S)
+comment_re = re.compile(r'("(?:\\.|[^"\\])*")|//[^\n]*|/\*.*?\*/', re.S)
 name_re = re.compile(r"\bname\s*:\s*\"([^\"]+)\"")
 str_re = re.compile(r"\"([^\"]+)\"")
 vis_re = re.compile(r"visibility\s*:\s*\[[^\]]*\]", re.S)
@@ -589,7 +589,7 @@ for rel_p in mk_files:
 grp_defs, grp_bps, grp_out = {}, {}, {}
 for rel_p in bp_files:
     with open(os.path.join(top, rel_p), "r", errors="ignore") as fp:
-        txt = comment_re.sub(" ", fp.read())
+        txt = comment_re.sub(lambda m: m.group(1) or " ", fp.read())
     gk = get_group(rel_p)
     txt_refs = name_line_re.sub(" ", vis_re.sub(" ", txt))
     refs = set()
