@@ -105,27 +105,30 @@ prep() {
     work_dev="$(stat -c '%d' "${WORKDIR}" 2>/dev/null || echo "${swap_dev}")"
     avail_gb="$(df -BG --output=avail "${swap_dir}" 2>/dev/null | awk 'NR==2{gsub(/[^0-9]/,"",$1); print $1+0}' || echo 0)"
     if [ "${swap_dev}" != "${work_dev}" ]; then
-        if [ "${avail_gb}" -ge 30 ]; then
+        if [ "${avail_gb}" -ge 35 ]; then
+            swap_gb=18
+        elif [ "${avail_gb}" -ge 28 ]; then
             swap_gb=14
         elif [ "${avail_gb}" -ge 20 ]; then
             swap_gb=10
         fi
     else
         if [ "${avail_gb}" -ge 100 ]; then
-            swap_gb=14
+            swap_gb=16
         elif [ "${avail_gb}" -ge 85 ]; then
-            swap_gb=12
+            swap_gb=14
         elif [ "${avail_gb}" -ge 70 ]; then
-            swap_gb=8
+            swap_gb=10
         fi
     fi
 
-    # Give zram 5G headroom (~1.7G RAM compressed) so Soong rarely hits SSD/cow-root swap.
-    echo "[*] Configuring 5G zram (p=100) + ${swap_gb}G SSD backup swap at ${swap_file} (avail=${avail_gb}G, p=10)..."
+    # Keep zram at 2G lz4 (~0.7G RAM compressed) so Go/Runner retain max physical RAM
+    # while cold Blueprint/Soong pages spill cleanly to SSD /mnt/swapfile.
+    echo "[*] Configuring 2G lz4 zram (p=100) + ${swap_gb}G SSD backup swap at ${swap_file} (avail=${avail_gb}G, p=10)..."
     if sudo modprobe zram num_devices=1 2>/dev/null; then
-        ZDEV="$(sudo zramctl --find --size 5G --algorithm zstd 2>/dev/null \
-            || sudo zramctl --find --size 5G --algorithm lz4 2>/dev/null \
-            || sudo zramctl --find --size 5G 2>/dev/null || true)"
+        ZDEV="$(sudo zramctl --find --size 2G --algorithm lz4 2>/dev/null \
+            || sudo zramctl --find --size 2G --algorithm zstd 2>/dev/null \
+            || sudo zramctl --find --size 2G 2>/dev/null || true)"
         if [ -n "${ZDEV}" ]; then
             sudo mkswap "${ZDEV}" >/dev/null 2>&1 && sudo swapon -p 100 "${ZDEV}" 2>/dev/null || true
         fi
@@ -530,6 +533,96 @@ prune_heavy_media_payloads() {
     fi
 }
 
+generate_source_root_excludes() {
+    local product_mk="${WORKDIR}/device/samsung/j3y17lte/crdroid_j3y17lte.mk"
+    [ -f "${product_mk}" ] || return 0
+    if grep -q "PRODUCT_SOURCE_ROOT_DIRS" "${product_mk}"; then
+        return 0
+    fi
+    echo "[*] Computing zero-reference test/OEM Android.bp exclusions for PRODUCT_SOURCE_ROOT_DIRS..."
+    python3 - "${WORKDIR}" "${product_mk}" <<'PYEOF'
+import os, re, sys
+
+top, product_mk = sys.argv[1], sys.argv[2]
+cand_prefixes = (
+    "cts/tests/", "cts/hostsidetests/", "cts/apps/", "cts/suite/",
+    "device/google/", "external/deqp/", "external/robolectric/",
+    "external/autotest/", "external/wpt/", "test/mlts/",
+    "test/vts/", "test/vts-testcase/", "prebuilts/abi-dumps/",
+    "prebuilts/misc/common/robolectric/",
+)
+
+def get_group(rel_p):
+    for pfx in cand_prefixes:
+        if rel_p.startswith(pfx):
+            parts = rel_p.split("/")
+            if pfx in ("cts/tests/", "cts/hostsidetests/", "cts/apps/", "cts/suite/", "device/google/", "test/vts-testcase/"):
+                return "/".join(parts[:3]) + "/" if len(parts) >= 4 else None
+            return pfx
+    return None
+
+comment_re = re.compile(r"//.*?$|/\*.*?\*/", re.M | re.S)
+name_re = re.compile(r"\bname\s*:\s*\"([^\"]+)\"")
+str_re = re.compile(r"\"([^\"]+)\"")
+vis_re = re.compile(r"visibility\s*:\s*\[[^\]]*\]", re.S)
+name_line_re = re.compile(r"^[ \t]*name\s*:\s*\"[^\"]+\"", re.M)
+tok_re = re.compile(r"[A-Za-z0-9_.:-]+")
+
+bp_files, mk_files = [], []
+for r, ds, fs in os.walk(top):
+    rel_r = os.path.relpath(r, top)
+    if rel_r in ("out", ".repo", ".git") or rel_r.startswith(("out/", ".repo/", ".git/", "kernel/")):
+        ds[:] = []
+        continue
+    for f in fs:
+        if f == "Android.bp":
+            bp_files.append(os.path.join(rel_r, f) if rel_r != "." else f)
+        elif f == "Android.mk" or f.endswith(".mk"):
+            mk_files.append(os.path.join(rel_r, f) if rel_r != "." else f)
+
+non_cand_refs = set()
+for rel_p in mk_files:
+    if get_group(rel_p):
+        continue
+    with open(os.path.join(top, rel_p), "r", errors="ignore") as fp:
+        non_cand_refs.update(tok_re.findall(fp.read()))
+
+grp_defs, grp_bps, grp_out = {}, {}, {}
+for rel_p in bp_files:
+    with open(os.path.join(top, rel_p), "r", errors="ignore") as fp:
+        txt = comment_re.sub(" ", fp.read())
+    gk = get_group(rel_p)
+    txt_refs = name_line_re.sub(" ", vis_re.sub(" ", txt))
+    refs = {m.group(1).lstrip(":") for m in str_re.finditer(txt_refs)}
+    if gk:
+        grp_bps.setdefault(gk, []).append(rel_p)
+        grp_defs.setdefault(gk, set()).update(m.group(1) for m in name_re.finditer(txt))
+        grp_out.setdefault(gk, set()).update(refs)
+    else:
+        non_cand_refs |= refs
+
+kept = set(grp_bps)
+while True:
+    ref_sources = {s: {"__ROOT__"} for s in non_cand_refs}
+    for g in kept:
+        for s in grp_out[g]:
+            ref_sources.setdefault(s, set()).add(g)
+    removed = {g for g in kept if all(len(ref_sources.get(m, set()) - {g}) == 0 for m in grp_defs[g])}
+    if not removed:
+        break
+    kept -= removed
+
+dropped = sorted(set(grp_bps) - kept)
+dropped_bps = sum(len(grp_bps[g]) for g in dropped)
+if dropped:
+    with open(product_mk, "a") as fp:
+        fp.write("\n# Auto-pruned zero-ref test/OEM subtrees to minimize Soong memory\n")
+        for g in dropped:
+            fp.write(f"PRODUCT_SOURCE_ROOT_DIRS += -{g}\n")
+print(f"[+] Excluded {len(dropped)} zero-ref dir groups ({dropped_bps} Android.bp files) via PRODUCT_SOURCE_ROOT_DIRS.")
+PYEOF
+}
+
 sync_tree() {
     export PATH="${HOME}/bin:${PATH}"
     mkdir -p "${WORKDIR}" "${ARTIFACTS_DIR}"
@@ -622,6 +715,7 @@ sync_tree() {
     detect_active_toolchains
     prune_unused_toolchains
     prune_heavy_media_payloads
+    generate_source_root_excludes
 
     show_disk "after-prune"
     du -d 2 -h "${WORKDIR}" 2>/dev/null | sort -hr | head -n 25 || true
@@ -707,7 +801,7 @@ shrink_swapfile_for_ninja() {
     if [ "${cur_gb}" -le 3 ]; then
         return 0
     fi
-    echo "[*] Soong+Kati finished; shrinking SSD swapfile from ${cur_gb}G to 3G (+5G zram = 8G swap, swappiness=10)..."
+    echo "[*] Soong+Kati finished; shrinking SSD swapfile from ${cur_gb}G to 3G (+2G zram = 5G swap, swappiness=10)..."
     sudo swapoff "${swap_file}" 2>/dev/null || return 0
     sudo rm -f "${swap_file}"
     for method in fallocate dd; do
@@ -901,8 +995,8 @@ build_rom() {
     export SOONG_NINJA=ninja
     export SOONG_INCREMENTAL_ANALYSIS=false
     export NINJA_HIGHMEM_NUM_JOBS="${NINJA_HIGHMEM_NUM_JOBS:-2}"
-    export GOGC=25
-    export GOMEMLIMIT=9GiB
+    export GOGC=40
+    export GOMEMLIMIT=12GiB
     if [ "${CLEAN_DEBUG_SYMBOLS}" = "true" ]; then
         export CLANG_DEFAULT_DEBUG_LEVEL=debug_level_0
     fi
@@ -968,8 +1062,8 @@ build_rom() {
         return 1
     fi
     cat "${ARTIFACTS_DIR}/breakfast.log" | tee -a "${ARTIFACTS_DIR}/build.log"
-    # Keep Soong's Go heap in physical RAM/zram during Phase 1 instead of thrashing 10+ GiB on SSD swap.
-    sudo sysctl -w vm.swappiness=20 vm.page-cluster=0 vm.vfs_cache_pressure=100 >/dev/null 2>&1 || true
+    # Allow kernel to page cold Soong data cleanly to /mnt/swapfile while preserving 256MiB headroom for GitHub Runner.Worker.
+    sudo sysctl -w vm.swappiness=60 vm.page-cluster=0 vm.vfs_cache_pressure=150 vm.min_free_kbytes=262144 >/dev/null 2>&1 || true
     echo "[*] Phase 1: generating Soong/Kati ninja graph for crdroid_j3y17lte-${BUILD_VARIANT} (--skip-ninja, GOMEMLIMIT=${GOMEMLIMIT})..." | tee -a "${ARTIFACTS_DIR}/build.log"
     mka --skip-ninja bacon 2>&1 | tee -a "${ARTIFACTS_DIR}/build.log"
     local soong_rc="${PIPESTATUS[0]}"
