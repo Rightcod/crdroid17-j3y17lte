@@ -592,10 +592,28 @@ for rel_p in bp_files:
         txt = comment_re.sub(" ", fp.read())
     gk = get_group(rel_p)
     txt_refs = name_line_re.sub(" ", vis_re.sub(" ", txt))
-    refs = {m.group(1).lstrip(":") for m in str_re.finditer(txt_refs)}
+    refs = set()
+    for m in str_re.finditer(txt_refs):
+        raw = m.group(1)
+        if not raw:
+            continue
+        mod = raw.split(":")[-1]
+        if mod:
+            refs.add(mod)
+        if raw.startswith("//"):
+            dir_part = raw[2:].split(":")[0].strip("/") + "/"
+            for pfx in cand_prefixes:
+                if dir_part.startswith(pfx):
+                    parts = (dir_part + "Android.bp").split("/")
+                    if pfx in ("cts/tests/", "cts/hostsidetests/", "cts/apps/", "cts/suite/", "device/google/", "test/vts-testcase/"):
+                        if len(parts) >= 4:
+                            refs.add("__GRP__:" + "/".join(parts[:3]) + "/")
+                    else:
+                        refs.add("__GRP__:" + pfx)
     if gk:
         grp_bps.setdefault(gk, []).append(rel_p)
         grp_defs.setdefault(gk, set()).update(m.group(1) for m in name_re.finditer(txt))
+        grp_defs[gk].add("__GRP__:" + gk)
         grp_out.setdefault(gk, set()).update(refs)
     else:
         non_cand_refs |= refs
