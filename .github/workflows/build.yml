@@ -21,13 +21,33 @@ on:
         description: "Disable clang debug symbols to save RAM/disk"
         type: boolean
         default: true
+      stage:
+        description: "Checkpoint mode (auto resumes GDrive out/ checkpoint; fresh starts clean)"
+        type: choice
+        options:
+          - auto
+          - fresh
+        default: auto
+      max_build_minutes:
+        description: "Clean pause budget for build step (minutes)"
+        type: string
+        default: "220"
+      auto_chain:
+        description: "Auto-dispatch next run when cleanly paused"
+        type: boolean
+        default: true
+      chain_depth:
+        description: "Internal auto-chain counter"
+        type: string
+        default: "0"
 
 concurrency:
   group: crdroid17-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 permissions:
   contents: write
+  actions: write
 
 jobs:
   build-crdroid17:
@@ -37,6 +57,10 @@ jobs:
       BUILD_VARIANT: ${{ inputs.build_variant || 'userdebug' }}
       BUILD_JOBS: ${{ inputs.build_jobs || '4' }}
       CLEAN_DEBUG_SYMBOLS: ${{ inputs.clean_debug_symbols == false && 'false' || 'true' }}
+      BUILD_STAGE: ${{ inputs.stage || 'auto' }}
+      MAX_BUILD_MINUTES: ${{ inputs.max_build_minutes || '220' }}
+      AUTO_CHAIN: ${{ inputs.auto_chain == false && 'false' || 'true' }}
+      CHAIN_DEPTH: ${{ inputs.chain_depth || '0' }}
 
     steps:
       - name: Checkout repository
@@ -94,7 +118,7 @@ jobs:
 
       - name: Build crDroid 17 (crdroid_j3y17lte arm64-only) and stage ZIP
         id: build_step
-        timeout-minutes: 322
+        timeout-minutes: 270
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
@@ -123,3 +147,20 @@ jobs:
           path: ${{ env.ARTIFACTS_DIR }}
           if-no-files-found: warn
           retention-days: 7
+
+      - name: Auto-chain next checkpoint stage
+        if: success()
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          STATE="$(cat "${ARTIFACTS_DIR}/.build-state" 2>/dev/null || echo done)"
+          echo "Build state: ${STATE}, auto_chain=${AUTO_CHAIN}, chain_depth=${CHAIN_DEPTH}"
+          if [ "${STATE}" = "paused" ] && [ "${AUTO_CHAIN}" = "true" ] && [ "${CHAIN_DEPTH}" -lt 6 ]; then
+            NEXT_DEPTH="$((CHAIN_DEPTH + 1))"
+            echo "Dispatching next checkpoint stage (chain_depth=${NEXT_DEPTH})..."
+            curl -fsSL -X POST \
+              -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              -d "{\"ref\":\"${{ github.ref_name }}\",\"inputs\":{\"build_variant\":\"${BUILD_VARIANT}\",\"build_jobs\":\"${BUILD_JOBS}\",\"clean_debug_symbols\":${CLEAN_DEBUG_SYMBOLS},\"stage\":\"auto\",\"max_build_minutes\":\"${MAX_BUILD_MINUTES}\",\"auto_chain\":true,\"chain_depth\":\"${NEXT_DEPTH}\"}}" \
+              "https://api.github.com/repos/${{ github.repository }}/actions/workflows/build.yml/dispatches"
+          fi

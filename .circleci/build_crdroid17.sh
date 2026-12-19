@@ -733,6 +733,7 @@ sync_tree() {
     prune_unused_toolchains
     prune_heavy_media_payloads
     generate_source_root_excludes
+    normalize_src_mtimes
 
     show_disk "after-prune"
     du -d 2 -h "${WORKDIR}" 2>/dev/null | sort -hr | head -n 25 || true
@@ -742,8 +743,126 @@ sync_tree() {
 
 GDRIVE_FOLDER="${GDRIVE_FOLDER:-crdroid17-j3y17lte}"
 CCACHE_ARCHIVE_NAME="${CCACHE_ARCHIVE_NAME:-ccache-arm64.tar.zst}"
-CCACHE_MAXSIZE="${CCACHE_MAXSIZE:-4.5G}"
+CCACHE_MAXSIZE="${CCACHE_MAXSIZE:-8G}"
+OUT_ARCHIVE_NAME="${OUT_ARCHIVE_NAME:-out-checkpoint.tar.zst}"
+OUT_META_NAME="${OUT_META_NAME:-out-checkpoint.meta}"
+CACHE_EPOCH="${CACHE_EPOCH:-v1}"
+BUILD_STAGE="${BUILD_STAGE:-auto}"
+MAX_BUILD_MINUTES="${MAX_BUILD_MINUTES:-220}"
 RCLONE_REMOTE=""
+
+normalize_src_mtimes() {
+    echo "[*] Normalizing source tree mtimes to 2026-01-01T00:00:00Z for cross-run out/ resume..."
+    find "${WORKDIR}" -path "${WORKDIR}/out" -prune -o -print0 2>/dev/null \
+        | xargs -0 -r -P4 -n 2000 touch -h -d '@1767225600' 2>/dev/null || true
+}
+
+compute_cache_key() {
+    {
+        echo "epoch=${CACHE_EPOCH}"
+        echo "variant=${BUILD_VARIANT}"
+        echo "clean_debug=${CLEAN_DEBUG_SYMBOLS}"
+        echo "workdir=${WORKDIR}"
+        sha256sum "${META_DIR}/local_manifests/j3y17lte_crdroid17.xml"
+        find "${META_DIR}/patches" -type f | sort | xargs sha256sum
+    } | sha256sum | awk '{print $1}'
+}
+
+export_deterministic_build_env() {
+    export BUILD_USERNAME="builder"
+    export BUILD_HOSTNAME="crdroid-ci"
+    export BUILD_NUMBER="eng.ci.20261219"
+    export BUILD_DATETIME="1766102400"
+    export TZ="UTC"
+    export LC_ALL="C"
+}
+
+restore_out_checkpoint() {
+    [ "${BUILD_STAGE}" != "fresh" ] || {
+        echo "[*] BUILD_STAGE=fresh requested; skipping out/ checkpoint restore."
+        return 1
+    }
+    setup_rclone || return 1
+    local remote_dir="${RCLONE_REMOTE}${GDRIVE_FOLDER}"
+    local expected_key meta_content remote_key remote_workdir remote_stage
+    expected_key="$(compute_cache_key)"
+    meta_content="$(rclone cat "${remote_dir}/${OUT_META_NAME}" 2>/dev/null || true)"
+    if [ -z "${meta_content}" ]; then
+        echo "[*] No out/ checkpoint metadata found on Google Drive (${remote_dir}/${OUT_META_NAME})."
+        return 1
+    fi
+    remote_key="$(awk -F= '/^cache_key=/{print $2; exit}' <<<"${meta_content}")"
+    remote_workdir="$(awk -F= '/^workdir=/{print $2; exit}' <<<"${meta_content}")"
+    remote_stage="$(awk -F= '/^progress=/{print $2; exit}' <<<"${meta_content}")"
+    echo "[*] Found out/ checkpoint on Google Drive: key=${remote_key:0:12} workdir=${remote_workdir} progress=[${remote_stage}]"
+    if [ "${remote_key}" != "${expected_key}" ] || [ "${remote_workdir}" != "${WORKDIR}" ]; then
+        echo "[!] Checkpoint key/workdir mismatch (expected key=${expected_key:0:12} workdir=${WORKDIR}); starting fresh."
+        return 1
+    fi
+
+    echo "[*] Streaming restore of ${OUT_ARCHIVE_NAME} from Google Drive into ${WORKDIR}..."
+    rm -rf "${WORKDIR}/out"
+    set -o pipefail
+    if rclone cat --retries=3 "${remote_dir}/${OUT_ARCHIVE_NAME}" | tar -I "zstd -d -T0" -xf - -C "${WORKDIR}"; then
+        rm -f "${WORKDIR}/out/.lock" "${WORKDIR}/out/.ninja_lock" "${WORKDIR}/out/soong/.lock"
+        mkdir -p "${WORKDIR}/out/soong/.temp"
+        if [ -s "${WORKDIR}/out/soong/build.lineage_j3y17lte.ninja" ] && [ -s "${WORKDIR}/out/combined-lineage_j3y17lte.ninja" ]; then
+            echo "[+] Restored out/ checkpoint ($(du -sh "${WORKDIR}/out" 2>/dev/null | awk '{print $1}'), ninja_log lines=$(wc -l < "${WORKDIR}/out/.ninja_log" 2>/dev/null || echo 0))."
+            return 0
+        fi
+        echo "[!] Restored out/ archive is missing ninja files; discarding."
+    else
+        echo "[!] Failed streaming restore of ${OUT_ARCHIVE_NAME}; starting fresh."
+    fi
+    rm -rf "${WORKDIR}/out"
+    return 1
+}
+
+save_out_checkpoint() {
+    [ -d "${WORKDIR}/out" ] || return 1
+    [ -s "${WORKDIR}/out/soong/build.lineage_j3y17lte.ninja" ] || {
+        echo "[!] No Soong ninja graph in out/; skipping out/ checkpoint upload."
+        return 1
+    }
+    setup_rclone || {
+        echo "[!] Google Drive not configured; cannot save out/ checkpoint."
+        return 1
+    }
+    local remote_dir="${RCLONE_REMOTE}${GDRIVE_FOLDER}"
+    local cache_key out_gb progress_line
+    cache_key="$(compute_cache_key)"
+    out_gb="$(du -sh "${WORKDIR}/out" 2>/dev/null | awk '{print $1}' || echo unknown)"
+    progress_line="$(grep -oE '\[[[:space:]]*[0-9]+%[[:space:]]+[0-9]+/[0-9]+\]' "${ARTIFACTS_DIR}/build.log" 2>/dev/null | tail -n 1 || echo "phase1")"
+
+    echo "[*] Streaming out/ checkpoint (${out_gb}, ${progress_line}) directly to Google Drive..."
+    rclone mkdir "${remote_dir}" >/dev/null 2>&1 || true
+    local tmp_remote="${remote_dir}/${OUT_ARCHIVE_NAME}.tmp"
+    local final_remote="${remote_dir}/${OUT_ARCHIVE_NAME}"
+    set -o pipefail
+    if tar -I "zstd -T0 -1" -cf - \
+        --exclude='out/.lock' \
+        --exclude='out/.ninja_lock' \
+        --exclude='out/soong/.lock' \
+        --exclude='out/soong/.temp/*' \
+        -C "${WORKDIR}" out \
+        | rclone rcat --retries=3 --drive-chunk-size=32M "${tmp_remote}"; then
+        rclone moveto "${tmp_remote}" "${final_remote}"
+        {
+            echo "cache_key=${cache_key}"
+            echo "workdir=${WORKDIR}"
+            echo "progress=${progress_line}"
+            echo "out_size=${out_gb}"
+            echo "saved_at=$(date -u -Is)"
+            echo "run_number=${GITHUB_RUN_NUMBER:-manual}"
+            echo "sha=${GITHUB_SHA:-head}"
+        } | rclone rcat --retries=3 "${remote_dir}/${OUT_META_NAME}"
+        echo "[+] Saved out/ checkpoint (${progress_line}) to ${final_remote}."
+        return 0
+    fi
+    echo "[-] Streaming out/ checkpoint upload failed!"
+    rclone deletefile "${tmp_remote}" >/dev/null 2>&1 || true
+    return 1
+}
 
 setup_rclone() {
     [ -n "${RCLONE_CONF:-}" ] || return 1
@@ -815,23 +934,24 @@ shrink_swapfile_for_ninja() {
     [ -f "${swap_file}" ] || return 0
     local cur_gb
     cur_gb="$(du -BG "${swap_file}" 2>/dev/null | awk '{gsub(/[^0-9]/,"",$1); print $1+0}' || echo 0)"
-    if [ "${cur_gb}" -le 3 ]; then
+    if [ "${cur_gb}" -le 8 ]; then
         return 0
     fi
-    echo "[*] Soong+Kati finished; shrinking SSD swapfile from ${cur_gb}G to 3G (+2G zram = 5G swap, swappiness=10)..."
+    echo "[*] Soong+Kati finished; shrinking SSD swapfile from ${cur_gb}G to 8G (+2G zram = 10G swap, swappiness=20)..."
     sudo swapoff "${swap_file}" 2>/dev/null || return 0
     sudo rm -f "${swap_file}"
     for method in fallocate dd; do
         if [ "${method}" = "fallocate" ]; then
-            sudo fallocate -l 3G "${swap_file}" 2>/dev/null || continue
+            sudo fallocate -l 8G "${swap_file}" 2>/dev/null || continue
         else
-            sudo dd if=/dev/zero of="${swap_file}" bs=1M count=3072 status=none 2>/dev/null || break
+            sudo dd if=/dev/zero of="${swap_file}" bs=1M count=8192 status=none 2>/dev/null || break
         fi
         if sudo chmod 600 "${swap_file}" && sudo mkswap "${swap_file}" >/dev/null 2>&1 && sudo swapon -p 10 "${swap_file}" 2>/dev/null; then
             break
         fi
         sudo rm -f "${swap_file}"
     done
+    sudo sysctl -w vm.swappiness=20 vm.vfs_cache_pressure=50 >/dev/null 2>&1 || true
     swapon --show || true
     show_disk "after-swap-shrink"
 }
@@ -897,27 +1017,20 @@ save_ccache() {
         fi
     fi
 
-    if [ -d "${WORKDIR}/out" ]; then
-        echo "[*] Clearing ${WORKDIR}/out after staging logs/artifacts so ccache packing has ample SSD headroom..."
-        rm -rf "${WORKDIR}/out"
-    fi
-
-    local tmp_tar="$(dirname "${CCACHE_DIR}")/${CCACHE_ARCHIVE_NAME}"
-    rm -f "${tmp_tar}" "${CCACHE_DIR}/.restored_marker"
-    echo "[*] Packing ccache (${size_mb} MiB) with zstd for Google Drive..."
-    if tar -I "zstd -T0 -1" -cf "${tmp_tar}" -C "${CCACHE_DIR}" .; then
-        local remote_path="${RCLONE_REMOTE}${GDRIVE_FOLDER}/${CCACHE_ARCHIVE_NAME}"
-        echo "[*] Uploading ${CCACHE_ARCHIVE_NAME} ($(du -sh "${tmp_tar}" | awk '{print $1}')) to Google Drive..."
-        rclone mkdir "${RCLONE_REMOTE}${GDRIVE_FOLDER}" >/dev/null 2>&1 || true
-        if rclone copyto --retries=3 --transfers=4 --drive-chunk-size=64M "${tmp_tar}" "${remote_path}"; then
-            echo "[+] Warm ccache saved to ${remote_path}"
-        else
-            echo "[!] Failed uploading ${CCACHE_ARCHIVE_NAME} to Google Drive."
-        fi
+    local remote_dir="${RCLONE_REMOTE}${GDRIVE_FOLDER}"
+    local tmp_remote="${remote_dir}/${CCACHE_ARCHIVE_NAME}.tmp"
+    local final_remote="${remote_dir}/${CCACHE_ARCHIVE_NAME}"
+    rm -f "${CCACHE_DIR}/.restored_marker"
+    echo "[*] Streaming ccache (${size_mb} MiB) with zstd directly to Google Drive..."
+    rclone mkdir "${remote_dir}" >/dev/null 2>&1 || true
+    set -o pipefail
+    if tar -I "zstd -T0 -1" -cf - -C "${CCACHE_DIR}" . | rclone rcat --retries=3 --drive-chunk-size=32M "${tmp_remote}"; then
+        rclone moveto "${tmp_remote}" "${final_remote}"
+        echo "[+] Warm ccache saved to ${final_remote}"
     else
-        echo "[!] Failed creating ${tmp_tar}; skipping Google Drive ccache upload."
+        echo "[!] Failed streaming ${CCACHE_ARCHIVE_NAME} to Google Drive."
+        rclone deletefile "${tmp_remote}" >/dev/null 2>&1 || true
     fi
-    rm -f "${tmp_tar}"
 }
 
 upload_to_gdrive() {
@@ -1006,7 +1119,9 @@ build_rom() {
     export PATH="${HOME}/bin:${PATH}"
     mkdir -p "${ARTIFACTS_DIR}"
     cd "${WORKDIR}"
+    echo "running" > "${ARTIFACTS_DIR}/.build-state"
 
+    export_deterministic_build_env
     setup_ccache
     export SKIP_ABI_CHECKS=true
     export SOONG_NINJA=ninja
@@ -1017,6 +1132,10 @@ build_rom() {
     if [ "${CLEAN_DEBUG_SYMBOLS}" = "true" ]; then
         export CLANG_DEFAULT_DEBUG_LEVEL=debug_level_0
     fi
+
+    local build_start_epoch budget_secs
+    build_start_epoch="$(date +%s)"
+    budget_secs="$(( MAX_BUILD_MINUTES * 60 ))"
 
     # Keep GitHub Runner daemon responsive and protected from OOM / swap starvation.
     for rpid in $(pgrep -f 'Runner\.(Listener|Worker)' 2>/dev/null || true); do
@@ -1070,40 +1189,96 @@ build_rom() {
     show_disk "before-build"
     : > "${ARTIFACTS_DIR}/build.log"
 
-    set +u
-    source build/envsetup.sh
-    export USE_THINLTO_CACHE=false
-    if ! breakfast j3y17lte "${BUILD_VARIANT}" >"${ARTIFACTS_DIR}/breakfast.log" 2>&1; then
-        cat "${ARTIFACTS_DIR}/breakfast.log"
-        cp -f "${ARTIFACTS_DIR}/breakfast.log" "${ARTIFACTS_DIR}/build.log"
-        return 1
+    local restored_out=false
+    if restore_out_checkpoint 2>&1 | tee -a "${ARTIFACTS_DIR}/build.log"; then
+        restored_out=true
     fi
-    cat "${ARTIFACTS_DIR}/breakfast.log" | tee -a "${ARTIFACTS_DIR}/build.log"
-    # Allow kernel to page cold Soong data cleanly to /mnt/swapfile while preserving 256MiB headroom for GitHub Runner.Worker.
-    sudo sysctl -w vm.swappiness=60 vm.page-cluster=0 vm.vfs_cache_pressure=150 vm.min_free_kbytes=262144 >/dev/null 2>&1 || true
-    echo "[*] Phase 1: generating Soong/Kati ninja graph for crdroid_j3y17lte-${BUILD_VARIANT} (--skip-ninja, GOMEMLIMIT=${GOMEMLIMIT})..." | tee -a "${ARTIFACTS_DIR}/build.log"
-    mka --skip-ninja bacon 2>&1 | tee -a "${ARTIFACTS_DIR}/build.log"
-    local soong_rc="${PIPESTATUS[0]}"
-    if [ "${soong_rc}" -ne 0 ]; then
-        set -u
-        return "${soong_rc}"
+
+    set +u
+    export USE_THINLTO_CACHE=false
+
+    local mka_rc=0
+    if [ "${restored_out}" = "false" ]; then
+        source build/envsetup.sh
+        if ! breakfast j3y17lte "${BUILD_VARIANT}" >"${ARTIFACTS_DIR}/breakfast.log" 2>&1; then
+            cat "${ARTIFACTS_DIR}/breakfast.log"
+            cp -f "${ARTIFACTS_DIR}/breakfast.log" "${ARTIFACTS_DIR}/build.log"
+            echo "error" > "${ARTIFACTS_DIR}/.build-state"
+            return 1
+        fi
+        cat "${ARTIFACTS_DIR}/breakfast.log" | tee -a "${ARTIFACTS_DIR}/build.log"
+        # Allow kernel to page cold Soong data cleanly to /mnt/swapfile while preserving 256MiB headroom for GitHub Runner.Worker.
+        sudo sysctl -w vm.swappiness=60 vm.page-cluster=0 vm.vfs_cache_pressure=150 vm.min_free_kbytes=262144 >/dev/null 2>&1 || true
+        echo "[*] Phase 1: generating Soong/Kati ninja graph for crdroid_j3y17lte-${BUILD_VARIANT} (--skip-ninja, GOMEMLIMIT=${GOMEMLIMIT})..." | tee -a "${ARTIFACTS_DIR}/build.log"
+        set +e
+        mka --skip-ninja bacon 2>&1 | tee -a "${ARTIFACTS_DIR}/build.log"
+        local soong_rc="${PIPESTATUS[0]}"
+        set -e
+        if [ "${soong_rc}" -ne 0 ]; then
+            set -u
+            echo "error" > "${ARTIFACTS_DIR}/.build-state"
+            return "${soong_rc}"
+        fi
+        ls -la "${WORKDIR}/out/"*.ninja "${WORKDIR}/out/soong/"*.ninja 2>/dev/null | tee -a "${ARTIFACTS_DIR}/build.log" || true
+        cp -f "${WORKDIR}/out/soong/soong.environment.used."* "${ARTIFACTS_DIR}/" 2>/dev/null || true
+    else
+        echo "[+] Skipping Phase 1 (Soong+Kati); resuming directly from restored out/ ninja graph!" | tee -a "${ARTIFACTS_DIR}/build.log"
+        ls -la "${WORKDIR}/out/"*.ninja "${WORKDIR}/out/soong/"*.ninja 2>/dev/null | tee -a "${ARTIFACTS_DIR}/build.log" || true
     fi
 
     shrink_swapfile_for_ninja 2>&1 | tee -a "${ARTIFACTS_DIR}/build.log" || true
     restore_ccache 2>&1 | tee -a "${ARTIFACTS_DIR}/build.log" || true
     ccache -z >/dev/null 2>&1 || true
 
-    echo "[*] Phase 2: building crdroid_j3y17lte-${BUILD_VARIANT} (arm64-only) with -j${BUILD_JOBS}, highmem=${NINJA_HIGHMEM_NUM_JOBS}..." | tee -a "${ARTIFACTS_DIR}/build.log"
+    local elapsed_secs remaining_secs
+    elapsed_secs="$(( $(date +%s) - build_start_epoch ))"
+    remaining_secs="$(( budget_secs - elapsed_secs ))"
+    if [ "${remaining_secs}" -lt 600 ]; then
+        remaining_secs=600
+    fi
+
+    echo "[*] Phase 2: building crdroid_j3y17lte-${BUILD_VARIANT} (arm64-only) with -j${BUILD_JOBS}, highmem=${NINJA_HIGHMEM_NUM_JOBS}, budget=${remaining_secs}s, restored_out=${restored_out}..." | tee -a "${ARTIFACTS_DIR}/build.log"
     ccache -s 2>/dev/null | tee -a "${ARTIFACTS_DIR}/build.log" || true
-    mka bacon -j"${BUILD_JOBS}" 2>&1 | tee -a "${ARTIFACTS_DIR}/build.log"
-    local mka_rc="${PIPESTATUS[0]}"
+
+    local combined_ninja="${WORKDIR}/out/combined-lineage_j3y17lte.ninja"
+    set +e
+    if [ "${restored_out}" = "true" ] && [ -s "${combined_ninja}" ] && [ -x "${WORKDIR}/prebuilts/build-tools/linux-x86/bin/ninja" ] && [ -d "${WORKDIR}/out/.path" ]; then
+        echo "[*] Launching ninja directly on ${combined_ninja} (bypassing soong_ui regeneration)..." | tee -a "${ARTIFACTS_DIR}/build.log"
+        timeout --signal=INT --kill-after=60 "${remaining_secs}" \
+            env PATH="${WORKDIR}/out/.path:${PATH}" \
+            TMPDIR="${WORKDIR}/out/soong/.temp" \
+            "${WORKDIR}/prebuilts/build-tools/linux-x86/bin/ninja" \
+            -j"${BUILD_JOBS}" -d keepdepfile -d keeprsp -w dupbuild=err \
+            -f "${combined_ninja}" bacon 2>&1 | tee -a "${ARTIFACTS_DIR}/build.log"
+        mka_rc="${PIPESTATUS[0]}"
+    else
+        timeout --signal=INT --kill-after=60 "${remaining_secs}" \
+            bash -c 'source build/envsetup.sh >/dev/null && breakfast j3y17lte "$1" >/dev/null && exec build/soong/soong_ui.bash --make-mode -j"$2" bacon' \
+            _ "${BUILD_VARIANT}" "${BUILD_JOBS}" 2>&1 | tee -a "${ARTIFACTS_DIR}/build.log"
+        mka_rc="${PIPESTATUS[0]}"
+    fi
+    set -e
     set -u
-    echo "=== ccache stats (after build) ===" | tee -a "${ARTIFACTS_DIR}/build.log"
+    echo "=== ccache stats (after build, rc=${mka_rc}) ===" | tee -a "${ARTIFACTS_DIR}/build.log"
     ccache -s 2>/dev/null | tee -a "${ARTIFACTS_DIR}/build.log" || true
+
+    if [ "${mka_rc}" -eq 124 ]; then
+        echo "[*] Clean stage pause reached (${MAX_BUILD_MINUTES}m budget); saving out/ checkpoint..." | tee -a "${ARTIFACTS_DIR}/build.log"
+        if save_out_checkpoint 2>&1 | tee -a "${ARTIFACTS_DIR}/build.log"; then
+            echo "paused" > "${ARTIFACTS_DIR}/.build-state"
+            return 0
+        fi
+        echo "error" > "${ARTIFACTS_DIR}/.build-state"
+        return 1
+    fi
     if [ "${mka_rc}" -ne 0 ]; then
+        echo "[!] Build failed (rc=${mka_rc}); attempting to checkpoint out/ so fix-and-retry resumes fast..." | tee -a "${ARTIFACTS_DIR}/build.log"
+        save_out_checkpoint 2>&1 | tee -a "${ARTIFACTS_DIR}/build.log" || true
+        echo "error" > "${ARTIFACTS_DIR}/.build-state"
         return "${mka_rc}"
     fi
 
+    echo "done" > "${ARTIFACTS_DIR}/.build-state"
     show_disk "after-build"
 
     local out_dir="${WORKDIR}/out/target/product/j3y17lte"
