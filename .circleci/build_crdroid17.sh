@@ -746,9 +746,10 @@ CCACHE_ARCHIVE_NAME="${CCACHE_ARCHIVE_NAME:-ccache-arm64.tar.zst}"
 CCACHE_MAXSIZE="${CCACHE_MAXSIZE:-8G}"
 OUT_ARCHIVE_NAME="${OUT_ARCHIVE_NAME:-out-checkpoint.tar.zst}"
 OUT_META_NAME="${OUT_META_NAME:-out-checkpoint.meta}"
+OUT_RELEASE_TAG="${OUT_RELEASE_TAG:-out-checkpoint}"
 CACHE_EPOCH="${CACHE_EPOCH:-v1}"
 BUILD_STAGE="${BUILD_STAGE:-auto}"
-MAX_BUILD_MINUTES="${MAX_BUILD_MINUTES:-220}"
+MAX_BUILD_MINUTES="${MAX_BUILD_MINUTES:-250}"
 RCLONE_REMOTE=""
 
 normalize_src_mtimes() {
@@ -777,33 +778,144 @@ export_deterministic_build_env() {
     export LC_ALL="C"
 }
 
+fetch_gh_release_meta() {
+    local repo="${GITHUB_REPOSITORY:-}"
+    local token="${GH_RELEASE_TOKEN:-${GITHUB_TOKEN:-}}"
+    [ -n "${repo}" ] && [ -n "${token}" ] || return 1
+    python3 - "${repo}" "${token}" "${OUT_RELEASE_TAG}" "${OUT_META_NAME}" <<'PY'
+import json, sys, urllib.request
+repo, token, tag, asset_name = sys.argv[1:5]
+hdrs = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json", "User-Agent": "crdroid-ci"}
+try:
+    req = urllib.request.Request(f"https://api.github.com/repos/{repo}/releases/tags/{tag}", headers=hdrs)
+    rel = json.loads(urllib.request.urlopen(req, timeout=25).read())
+    for a in rel.get("assets", []):
+        if a.get("name") == asset_name:
+            areq = urllib.request.Request(a["url"], headers={"Authorization": f"Bearer {token}", "Accept": "application/octet-stream", "User-Agent": "crdroid-ci"})
+            sys.stdout.buffer.write(urllib.request.urlopen(areq, timeout=25).read())
+            sys.exit(0)
+except Exception:
+    pass
+sys.exit(1)
+PY
+}
+
+download_gh_release_asset() {
+    local asset_name="$1"
+    local dest="$2"
+    local repo="${GITHUB_REPOSITORY:-}"
+    local token="${GH_RELEASE_TOKEN:-${GITHUB_TOKEN:-}}"
+    [ -n "${repo}" ] && [ -n "${token}" ] || return 1
+    local asset_url
+    asset_url="$(python3 - "${repo}" "${token}" "${OUT_RELEASE_TAG}" "${asset_name}" <<'PY'
+import json, sys, urllib.request
+repo, token, tag, name = sys.argv[1:5]
+hdrs = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json", "User-Agent": "crdroid-ci"}
+try:
+    req = urllib.request.Request(f"https://api.github.com/repos/{repo}/releases/tags/{tag}", headers=hdrs)
+    rel = json.loads(urllib.request.urlopen(req, timeout=25).read())
+    for a in rel.get("assets", []):
+        if a.get("name") == name:
+            print(a["url"])
+            sys.exit(0)
+except Exception:
+    pass
+sys.exit(1)
+PY
+)" || return 1
+    curl -fsSL --retry 5 --retry-delay 10 --retry-all-errors \
+        -H "Authorization: Bearer ${token}" \
+        -H "Accept: application/octet-stream" \
+        -o "${dest}" "${asset_url}"
+}
+
 restore_out_checkpoint() {
     [ "${BUILD_STAGE}" != "fresh" ] || {
         echo "[*] BUILD_STAGE=fresh requested; skipping out/ checkpoint restore."
         return 1
     }
-    setup_rclone || return 1
-    local remote_dir="${RCLONE_REMOTE}${GDRIVE_FOLDER}"
-    local expected_key meta_content remote_key remote_workdir remote_stage
+    local expected_key meta_content="" meta_src="" remote_dir=""
     expected_key="$(compute_cache_key)"
-    meta_content="$(rclone cat "${remote_dir}/${OUT_META_NAME}" 2>/dev/null || true)"
+
+    if setup_rclone >/dev/null 2>&1; then
+        remote_dir="${RCLONE_REMOTE}${GDRIVE_FOLDER}"
+        meta_content="$(rclone cat --retries=3 "${remote_dir}/${OUT_META_NAME}" 2>/dev/null || true)"
+        [ -n "${meta_content}" ] && meta_src="gdrive"
+    fi
     if [ -z "${meta_content}" ]; then
-        echo "[*] No out/ checkpoint metadata found on Google Drive (${remote_dir}/${OUT_META_NAME})."
+        meta_content="$(fetch_gh_release_meta 2>/dev/null || true)"
+        [ -n "${meta_content}" ] && meta_src="ghrelease"
+    fi
+    if [ -z "${meta_content}" ]; then
+        echo "[*] No out/ checkpoint metadata found on Google Drive or GitHub Release (${OUT_RELEASE_TAG})."
         return 1
     fi
+
+    local remote_key remote_workdir remote_stage remote_parts remote_storage
     remote_key="$(awk -F= '/^cache_key=/{print $2; exit}' <<<"${meta_content}")"
     remote_workdir="$(awk -F= '/^workdir=/{print $2; exit}' <<<"${meta_content}")"
     remote_stage="$(awk -F= '/^progress=/{print $2; exit}' <<<"${meta_content}")"
-    echo "[*] Found out/ checkpoint on Google Drive: key=${remote_key:0:12} workdir=${remote_workdir} progress=[${remote_stage}]"
+    remote_parts="$(awk -F= '/^parts=/{print $2; exit}' <<<"${meta_content}")"
+    remote_storage="$(awk -F= '/^storage=/{print $2; exit}' <<<"${meta_content}")"
+    [ -n "${remote_storage}" ] || remote_storage="${meta_src}"
+    echo "[*] Found out/ checkpoint (${remote_storage}): key=${remote_key:0:12} workdir=${remote_workdir} progress=[${remote_stage}] parts=[${remote_parts:-single}]"
     if [ "${remote_key}" != "${expected_key}" ] || [ "${remote_workdir}" != "${WORKDIR}" ]; then
         echo "[!] Checkpoint key/workdir mismatch (expected key=${expected_key:0:12} workdir=${WORKDIR}); starting fresh."
         return 1
     fi
 
-    echo "[*] Streaming restore of ${OUT_ARCHIVE_NAME} from Google Drive into ${WORKDIR}..."
-    rm -rf "${WORKDIR}/out"
-    set -o pipefail
-    if rclone cat --retries=3 "${remote_dir}/${OUT_ARCHIVE_NAME}" | tar -I "zstd -d -T0" -xf - -C "${WORKDIR}"; then
+    local ckpt_dir="$(dirname "${WORKDIR}")/.out_ckpt_restore"
+    rm -rf "${ckpt_dir}" "${WORKDIR}/out"
+    mkdir -p "${ckpt_dir}"
+
+    local ok=true
+    if [ -n "${remote_parts}" ]; then
+        IFS=',' read -r -a part_arr <<<"${remote_parts}"
+        for p in "${part_arr[@]}"; do
+            [ -n "${p}" ] || continue
+            echo "[*] Downloading checkpoint chunk ${p} (${remote_storage})..."
+            local got=false
+            if [ "${remote_storage}" = "gdrive" ] && [ -n "${remote_dir}" ]; then
+                for delay in 0 20 60; do
+                    [ "${delay}" -eq 0 ] || sleep "${delay}"
+                    if rclone copyto --retries=3 --low-level-retries=8 --tpslimit=2 "${remote_dir}/${p}" "${ckpt_dir}/${p}"; then
+                        got=true
+                        break
+                    fi
+                done
+            fi
+            if [ "${got}" = "false" ]; then
+                if download_gh_release_asset "${p}" "${ckpt_dir}/${p}"; then
+                    got=true
+                fi
+            fi
+            if [ "${got}" = "false" ] || [ ! -s "${ckpt_dir}/${p}" ]; then
+                echo "[!] Failed downloading chunk ${p}."
+                ok=false
+                break
+            fi
+        done
+        if [ "${ok}" = "true" ]; then
+            echo "[*] Extracting ${#part_arr[@]} checkpoint chunk(s) into ${WORKDIR}..."
+            set +e
+            cat "${ckpt_dir}"/out-ckpt.tar.zst.part* | tar -I "zstd -d -T0" -xf - -C "${WORKDIR}"
+            local ext_rc=$?
+            set -e
+            [ "${ext_rc}" -eq 0 ] || ok=false
+        fi
+    elif [ -n "${remote_dir}" ]; then
+        echo "[*] Streaming legacy single-file ${OUT_ARCHIVE_NAME} from Google Drive into ${WORKDIR}..."
+        set +e
+        rclone cat --retries=3 "${remote_dir}/${OUT_ARCHIVE_NAME}" | tar -I "zstd -d -T0" -xf - -C "${WORKDIR}"
+        local ext_rc=$?
+        set -e
+        [ "${ext_rc}" -eq 0 ] || ok=false
+    else
+        ok=false
+    fi
+    rm -rf "${ckpt_dir}"
+
+    if [ "${ok}" = "true" ]; then
         rm -f "${WORKDIR}/out/.lock" "${WORKDIR}/out/.ninja_lock" "${WORKDIR}/out/soong/.lock"
         mkdir -p "${WORKDIR}/out/soong/.temp"
         if [ -s "${WORKDIR}/out/soong/build.lineage_j3y17lte.ninja" ] && [ -s "${WORKDIR}/out/combined-lineage_j3y17lte.ninja" ]; then
@@ -812,7 +924,7 @@ restore_out_checkpoint() {
         fi
         echo "[!] Restored out/ archive is missing ninja files; discarding."
     else
-        echo "[!] Failed streaming restore of ${OUT_ARCHIVE_NAME}; starting fresh."
+        echo "[!] Failed restoring out/ checkpoint; starting fresh."
     fi
     rm -rf "${WORKDIR}/out"
     return 1
@@ -824,43 +936,129 @@ save_out_checkpoint() {
         echo "[!] No Soong ninja graph in out/; skipping out/ checkpoint upload."
         return 1
     }
-    setup_rclone || {
-        echo "[!] Google Drive not configured; cannot save out/ checkpoint."
-        return 1
-    }
-    local remote_dir="${RCLONE_REMOTE}${GDRIVE_FOLDER}"
-    local cache_key out_gb progress_line
+    local cache_key out_gb progress_line ckpt_dir avail_gb
     cache_key="$(compute_cache_key)"
     out_gb="$(du -sh "${WORKDIR}/out" 2>/dev/null | awk '{print $1}' || echo unknown)"
     progress_line="$(grep -oE '\[[[:space:]]*[0-9]+%[[:space:]]+[0-9]+/[0-9]+\]' "${ARTIFACTS_DIR}/build.log" 2>/dev/null | tail -n 1 || echo "phase1")"
+    ckpt_dir="$(dirname "${WORKDIR}")/.out_ckpt_save"
+    rm -rf "${ckpt_dir}"
+    mkdir -p "${ckpt_dir}"
+    avail_gb="$(df -BG --output=avail "$(dirname "${WORKDIR}")" | awk 'NR==2{gsub(/[^0-9]/,"",$1); print $1+0}')"
+    echo "[*] Packing out/ checkpoint (${out_gb}, ${progress_line}, avail=${avail_gb}G) into 1900 MiB zstd chunks..."
+    if [ "${avail_gb}" -lt 10 ]; then
+        echo "[!] Low disk (${avail_gb}G) for chunked checkpoint; skipping."
+        rm -rf "${ckpt_dir}"
+        return 1
+    fi
 
-    echo "[*] Streaming out/ checkpoint (${out_gb}, ${progress_line}) directly to Google Drive..."
-    rclone mkdir "${remote_dir}" >/dev/null 2>&1 || true
-    local tmp_remote="${remote_dir}/${OUT_ARCHIVE_NAME}.tmp"
-    local final_remote="${remote_dir}/${OUT_ARCHIVE_NAME}"
-    set -o pipefail
-    if tar -I "zstd -T0 -1" -cf - \
+    if ! tar -I "zstd -T0 -1" -cf - \
         --exclude='out/.lock' \
         --exclude='out/.ninja_lock' \
         --exclude='out/soong/.lock' \
         --exclude='out/soong/.temp/*' \
         -C "${WORKDIR}" out \
-        | rclone rcat --retries=3 --drive-chunk-size=32M "${tmp_remote}"; then
-        rclone moveto "${tmp_remote}" "${final_remote}"
-        {
-            echo "cache_key=${cache_key}"
-            echo "workdir=${WORKDIR}"
-            echo "progress=${progress_line}"
-            echo "out_size=${out_gb}"
-            echo "saved_at=$(date -u -Is)"
-            echo "run_number=${GITHUB_RUN_NUMBER:-manual}"
-            echo "sha=${GITHUB_SHA:-head}"
-        } | rclone rcat --retries=3 "${remote_dir}/${OUT_META_NAME}"
-        echo "[+] Saved out/ checkpoint (${progress_line}) to ${final_remote}."
-        return 0
+        | split -b 1900m -d -a 2 - "${ckpt_dir}/out-ckpt.tar.zst.part"; then
+        echo "[-] Failed packing out/ checkpoint chunks."
+        rm -rf "${ckpt_dir}"
+        return 1
     fi
-    echo "[-] Streaming out/ checkpoint upload failed!"
-    rclone deletefile "${tmp_remote}" >/dev/null 2>&1 || true
+
+    local parts=() part_names=()
+    shopt -s nullglob
+    parts=("${ckpt_dir}"/out-ckpt.tar.zst.part*)
+    shopt -u nullglob
+    if [ "${#parts[@]}" -eq 0 ]; then
+        echo "[-] No checkpoint chunks produced."
+        rm -rf "${ckpt_dir}"
+        return 1
+    fi
+    for f in "${parts[@]}"; do
+        part_names+=("$(basename "${f}")")
+    done
+    local parts_csv
+    parts_csv="$(IFS=,; echo "${part_names[*]}")"
+    echo "[+] Packed ${#parts[@]} chunk(s): $(du -sh "${ckpt_dir}" | awk '{print $1}') total (${parts_csv})."
+
+    local storage=""
+    if setup_rclone >/dev/null 2>&1; then
+        local remote_dir="${RCLONE_REMOTE}${GDRIVE_FOLDER}"
+        echo "[*] Uploading ${#parts[@]} checkpoint chunk(s) to Google Drive (${remote_dir})..."
+        rclone mkdir "${remote_dir}" >/dev/null 2>&1 || true
+        local gdrive_ok=true
+        for f in "${parts[@]}"; do
+            local base uploaded=false
+            base="$(basename "${f}")"
+            for delay in 0 25 75 150; do
+                if [ "${delay}" -gt 0 ]; then
+                    echo "[*] Retrying Google Drive upload for ${base} after ${delay}s backoff..."
+                    sleep "${delay}"
+                fi
+                if rclone copyto --retries=3 --low-level-retries=8 --drive-chunk-size=64M --tpslimit=2 "${f}" "${remote_dir}/${base}.tmp" \
+                    && rclone moveto "${remote_dir}/${base}.tmp" "${remote_dir}/${base}"; then
+                    uploaded=true
+                    echo "[+] Uploaded ${base} to Google Drive."
+                    break
+                fi
+                rclone deletefile "${remote_dir}/${base}.tmp" >/dev/null 2>&1 || true
+            done
+            if [ "${uploaded}" = "false" ]; then
+                echo "[!] Google Drive upload failed for ${base} (likely HTTP 429); falling back to GitHub Release ${OUT_RELEASE_TAG}."
+                gdrive_ok=false
+                break
+            fi
+        done
+        [ "${gdrive_ok}" = "true" ] && storage="gdrive"
+    fi
+
+    if [ -z "${storage}" ] && [ -n "${GITHUB_TOKEN:-}" ] && [ -n "${GITHUB_REPOSITORY:-}" ]; then
+        storage="ghrelease"
+        echo "[*] Writing ${OUT_META_NAME} and uploading ${#parts[@]} chunk(s) to GitHub Release ${OUT_RELEASE_TAG}..."
+    fi
+    if [ -z "${storage}" ]; then
+        echo "[-] Neither Google Drive nor GitHub Release accepted out/ checkpoint."
+        rm -rf "${ckpt_dir}"
+        return 1
+    fi
+
+    cat > "${ckpt_dir}/${OUT_META_NAME}" <<EOF
+cache_key=${cache_key}
+workdir=${WORKDIR}
+progress=${progress_line}
+out_size=${out_gb}
+parts=${parts_csv}
+storage=${storage}
+saved_at=$(date -u -Is)
+run_number=${GITHUB_RUN_NUMBER:-manual}
+sha=${GITHUB_SHA:-head}
+EOF
+
+    if [ "${storage}" = "gdrive" ]; then
+        local remote_dir="${RCLONE_REMOTE}${GDRIVE_FOLDER}"
+        if rclone copyto --retries=3 "${ckpt_dir}/${OUT_META_NAME}" "${remote_dir}/${OUT_META_NAME}"; then
+            echo "[+] Saved out/ checkpoint (${progress_line}, ${#parts[@]} chunk(s)) to Google Drive."
+            rm -rf "${ckpt_dir}"
+            return 0
+        fi
+        echo "[!] Failed uploading meta to Google Drive; mirroring meta+chunks to GitHub Release."
+        storage="ghrelease"
+        sed -i 's/^storage=.*/storage=ghrelease/' "${ckpt_dir}/${OUT_META_NAME}"
+    fi
+
+    if [ "${storage}" = "ghrelease" ]; then
+        local all_files=("${parts[@]}" "${ckpt_dir}/${OUT_META_NAME}")
+        if STRICT_UPLOAD="true" \
+           RELEASE_TAG="${OUT_RELEASE_TAG}" \
+           RELEASE_NAME="crDroid 17 Checkpoint (Run #${GITHUB_RUN_NUMBER:-manual})" \
+           REPLACE_RELEASE="true" \
+           upload_github_release "${all_files[@]}"; then
+            echo "[+] Saved out/ checkpoint (${progress_line}, ${#parts[@]} chunk(s)) to GitHub Release ${OUT_RELEASE_TAG}."
+            rm -rf "${ckpt_dir}"
+            return 0
+        fi
+    fi
+
+    echo "[-] Failed saving out/ checkpoint."
+    rm -rf "${ckpt_dir}"
     return 1
 }
 
@@ -1023,14 +1221,21 @@ save_ccache() {
     rm -f "${CCACHE_DIR}/.restored_marker"
     echo "[*] Streaming ccache (${size_mb} MiB) with zstd directly to Google Drive..."
     rclone mkdir "${remote_dir}" >/dev/null 2>&1 || true
-    set -o pipefail
-    if tar -I "zstd -T0 -1" -cf - -C "${CCACHE_DIR}" . | rclone rcat --retries=3 --drive-chunk-size=32M "${tmp_remote}"; then
-        rclone moveto "${tmp_remote}" "${final_remote}"
-        echo "[+] Warm ccache saved to ${final_remote}"
-    else
-        echo "[!] Failed streaming ${CCACHE_ARCHIVE_NAME} to Google Drive."
+    local saved_cc=false
+    for delay in 0 20 60; do
+        [ "${delay}" -eq 0 ] || sleep "${delay}"
+        set +e
+        tar -I "zstd -T0 -1" -cf - -C "${CCACHE_DIR}" . | rclone rcat --retries=3 --low-level-retries=8 --drive-chunk-size=64M --tpslimit=2 "${tmp_remote}"
+        local rc=$?
+        set -e
+        if [ "${rc}" -eq 0 ] && rclone moveto "${tmp_remote}" "${final_remote}"; then
+            echo "[+] Warm ccache saved to ${final_remote}"
+            saved_cc=true
+            break
+        fi
         rclone deletefile "${tmp_remote}" >/dev/null 2>&1 || true
-    fi
+    done
+    [ "${saved_cc}" = "true" ] || echo "[!] Failed streaming ${CCACHE_ARCHIVE_NAME} to Google Drive (GHA cache fallback remains active)."
 }
 
 upload_to_gdrive() {
@@ -1094,9 +1299,11 @@ upload_github_release() {
     upload_url="$(python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("upload_url","").split("{")[0])' <<<"${resp}" 2>/dev/null || true)"
     if [ -z "${upload_url}" ]; then
         echo "[!] Could not resolve GitHub Release upload_url."
+        [ "${STRICT_UPLOAD:-false}" = "true" ] && return 1
         return 0
     fi
 
+    local upload_rc=0
     for f in "${files[@]}"; do
         [ -s "${f}" ] || continue
         local base size_bytes
@@ -1104,15 +1311,21 @@ upload_github_release() {
         size_bytes="$(stat -c '%s' "${f}" 2>/dev/null || echo 0)"
         if [ "${size_bytes}" -ge 2097152000 ]; then
             echo "[*] Skipping GitHub Release upload for ${base} (${size_bytes} bytes >= 2 GiB GitHub limit; uploaded to Google Drive)."
+            [ "${STRICT_UPLOAD:-false}" = "true" ] && upload_rc=1
             continue
         fi
         echo "[*] Uploading ${base} to GitHub Release ${tag}..."
-        curl -fsSL -X POST \
+        if ! curl -fsSL --retry 4 --retry-delay 10 --retry-all-errors -X POST \
             -H "Authorization: Bearer ${token}" \
             -H "Content-Type: application/octet-stream" \
             --data-binary "@${f}" \
-            "${upload_url}?name=${base}" >/dev/null || echo "[!] Upload failed for ${base}"
+            "${upload_url}?name=${base}" >/dev/null; then
+            echo "[!] Upload failed for ${base}"
+            upload_rc=1
+        fi
     done
+    [ "${STRICT_UPLOAD:-false}" = "true" ] && return "${upload_rc}"
+    return 0
 }
 
 build_rom() {
@@ -1123,6 +1336,7 @@ build_rom() {
 
     export_deterministic_build_env
     setup_ccache
+    echo "[*] Build env: variant=${BUILD_VARIANT} jobs=${BUILD_JOBS} clean_debug=${CLEAN_DEBUG_SYMBOLS} auto_chain=${AUTO_CHAIN:-unset} chain_depth=${CHAIN_DEPTH:-0} max_min=${MAX_BUILD_MINUTES} stage=${BUILD_STAGE}"
     export SKIP_ABI_CHECKS=true
     export SOONG_NINJA=ninja
     export SOONG_INCREMENTAL_ANALYSIS=false

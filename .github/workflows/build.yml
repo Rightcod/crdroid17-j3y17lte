@@ -31,7 +31,7 @@ on:
       max_build_minutes:
         description: "Clean pause budget for build step (minutes)"
         type: string
-        default: "220"
+        default: "250"
       auto_chain:
         description: "Auto-dispatch next run when cleanly paused"
         type: boolean
@@ -56,10 +56,10 @@ jobs:
     env:
       BUILD_VARIANT: ${{ inputs.build_variant || 'userdebug' }}
       BUILD_JOBS: ${{ inputs.build_jobs || '4' }}
-      CLEAN_DEBUG_SYMBOLS: ${{ inputs.clean_debug_symbols == false && 'false' || 'true' }}
+      CLEAN_DEBUG_SYMBOLS: ${{ github.event_name != 'workflow_dispatch' && 'true' || (inputs.clean_debug_symbols && 'true' || 'false') }}
       BUILD_STAGE: ${{ inputs.stage || 'auto' }}
-      MAX_BUILD_MINUTES: ${{ inputs.max_build_minutes || '220' }}
-      AUTO_CHAIN: ${{ inputs.auto_chain == false && 'false' || 'true' }}
+      MAX_BUILD_MINUTES: ${{ inputs.max_build_minutes || '250' }}
+      AUTO_CHAIN: ${{ github.event_name != 'workflow_dispatch' && 'true' || (inputs.auto_chain && 'true' || 'false') }}
       CHAIN_DEPTH: ${{ inputs.chain_depth || '0' }}
 
     steps:
@@ -118,7 +118,7 @@ jobs:
 
       - name: Build crDroid 17 (crdroid_j3y17lte arm64-only) and stage ZIP
         id: build_step
-        timeout-minutes: 270
+        timeout-minutes: 305
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
