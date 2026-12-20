@@ -724,6 +724,9 @@ sync_tree() {
         PYTHONPATH="${WORKDIR}/tools/extract-utils${PYTHONPATH:+:${PYTHONPATH}}" ./extract-j3y17lte-all.sh
     )
 
+    echo "[*] Saving pinned repo manifest snapshot..."
+    repo manifest -r -o "${ARTIFACTS_DIR}/manifest-pinned.xml" 2>/dev/null || true
+
     echo "[*] Pruning remaining .repo, .git metadata, extract temp, and non-build media payloads..."
     rm -rf "${WORKDIR}/vendor/samsung/tmp"
     rm -rf "${WORKDIR}/.repo"
@@ -747,7 +750,7 @@ CCACHE_MAXSIZE="${CCACHE_MAXSIZE:-8G}"
 OUT_ARCHIVE_NAME="${OUT_ARCHIVE_NAME:-out-checkpoint.tar.zst}"
 OUT_META_NAME="${OUT_META_NAME:-out-checkpoint.meta}"
 OUT_RELEASE_TAG="${OUT_RELEASE_TAG:-out-checkpoint}"
-CACHE_EPOCH="${CACHE_EPOCH:-v1}"
+CACHE_EPOCH="${CACHE_EPOCH:-v2}"
 BUILD_STAGE="${BUILD_STAGE:-auto}"
 MAX_BUILD_MINUTES="${MAX_BUILD_MINUTES:-250}"
 RCLONE_REMOTE=""
