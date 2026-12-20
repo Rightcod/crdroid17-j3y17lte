@@ -650,11 +650,47 @@ sync_tree() {
     git config --global color.ui false
 
     echo "[*] Initializing crDroid 17.0 shallow manifest..."
+    local use_pinned_manifest=false
+    local pinned_src=""
+    if [ "${BUILD_STAGE}" != "fresh" ]; then
+        if [ -s "${META_DIR}/pinned_manifest.xml" ]; then
+            pinned_src="${META_DIR}/pinned_manifest.xml"
+        else
+            local expected_key meta_content="" remote_key=""
+            expected_key="$(compute_cache_key)"
+            if setup_rclone >/dev/null 2>&1; then
+                meta_content="$(rclone cat --retries=3 "${RCLONE_REMOTE}${GDRIVE_FOLDER}/${OUT_META_NAME}" 2>/dev/null || true)"
+            fi
+            if [ -z "${meta_content}" ]; then
+                meta_content="$(fetch_gh_release_meta 2>/dev/null || true)"
+            fi
+            remote_key="$(awk -F= '/^cache_key=/{print $2; exit}' <<<"${meta_content}")"
+            if [ -n "${remote_key}" ] && [ "${remote_key}" = "${expected_key}" ]; then
+                mkdir -p "${ARTIFACTS_DIR}"
+                if [ -n "${RCLONE_REMOTE}" ] && rclone copyto --retries=3 "${RCLONE_REMOTE}${GDRIVE_FOLDER}/manifest-pinned.xml" "${ARTIFACTS_DIR}/manifest-pinned.xml.restored" 2>/dev/null && [ -s "${ARTIFACTS_DIR}/manifest-pinned.xml.restored" ]; then
+                    pinned_src="${ARTIFACTS_DIR}/manifest-pinned.xml.restored"
+                elif download_gh_release_asset "manifest-pinned.xml" "${ARTIFACTS_DIR}/manifest-pinned.xml.restored" 2>/dev/null && [ -s "${ARTIFACTS_DIR}/manifest-pinned.xml.restored" ]; then
+                    pinned_src="${ARTIFACTS_DIR}/manifest-pinned.xml.restored"
+                fi
+            fi
+        fi
+        if [ -n "${pinned_src}" ] && [ -s "${pinned_src}" ]; then
+            use_pinned_manifest=true
+        fi
+    fi
     repo init -u https://github.com/crdroidandroid/android.git -b 17.0 --depth=1 --git-lfs --no-clone-bundle
+    if [ "${use_pinned_manifest}" = "true" ]; then
+        echo "[*] Using pinned manifest (${pinned_src}) to keep cross-run out/ checkpoint consistent..."
+        cp -f "${pinned_src}" "${WORKDIR}/.repo/manifests/pinned.xml"
+        repo init -m pinned.xml
+        cp -f "${pinned_src}" "${ARTIFACTS_DIR}/manifest-pinned.xml"
+    fi
 
-    mkdir -p "${WORKDIR}/.repo/local_manifests"
-    cp -f "${META_DIR}/local_manifests/j3y17lte_crdroid17.xml" \
-        "${WORKDIR}/.repo/local_manifests/j3y17lte_crdroid17.xml"
+    if [ "${use_pinned_manifest}" != "true" ] || ! grep -q 'device/samsung/j3y17lte' "${pinned_src}"; then
+        mkdir -p "${WORKDIR}/.repo/local_manifests"
+        cp -f "${META_DIR}/local_manifests/j3y17lte_crdroid17.xml" \
+            "${WORKDIR}/.repo/local_manifests/j3y17lte_crdroid17.xml"
+    fi
 
     # Sync build metadata first so active clang/rust toolchains are detected accurately.
     local ALL_PROJECTS
@@ -725,7 +761,9 @@ sync_tree() {
     )
 
     echo "[*] Saving pinned repo manifest snapshot..."
-    repo manifest -r -o "${ARTIFACTS_DIR}/manifest-pinned.xml" 2>/dev/null || true
+    if [ ! -s "${ARTIFACTS_DIR}/manifest-pinned.xml" ]; then
+        repo manifest -r -o "${ARTIFACTS_DIR}/manifest-pinned.xml" 2>/dev/null || true
+    fi
 
     echo "[*] Pruning remaining .repo, .git metadata, extract temp, and non-build media payloads..."
     rm -rf "${WORKDIR}/vendor/samsung/tmp"
@@ -1037,6 +1075,9 @@ EOF
 
     if [ "${storage}" = "gdrive" ]; then
         local remote_dir="${RCLONE_REMOTE}${GDRIVE_FOLDER}"
+        if [ -s "${ARTIFACTS_DIR}/manifest-pinned.xml" ]; then
+            rclone copyto --retries=3 "${ARTIFACTS_DIR}/manifest-pinned.xml" "${remote_dir}/manifest-pinned.xml" >/dev/null 2>&1 || true
+        fi
         if rclone copyto --retries=3 "${ckpt_dir}/${OUT_META_NAME}" "${remote_dir}/${OUT_META_NAME}"; then
             echo "[+] Saved out/ checkpoint (${progress_line}, ${#parts[@]} chunk(s)) to Google Drive."
             rm -rf "${ckpt_dir}"
@@ -1049,6 +1090,7 @@ EOF
 
     if [ "${storage}" = "ghrelease" ]; then
         local all_files=("${parts[@]}" "${ckpt_dir}/${OUT_META_NAME}")
+        [ -s "${ARTIFACTS_DIR}/manifest-pinned.xml" ] && all_files+=("${ARTIFACTS_DIR}/manifest-pinned.xml")
         if STRICT_UPLOAD="true" \
            RELEASE_TAG="${OUT_RELEASE_TAG}" \
            RELEASE_NAME="crDroid 17 Checkpoint (Run #${GITHUB_RUN_NUMBER:-manual})" \

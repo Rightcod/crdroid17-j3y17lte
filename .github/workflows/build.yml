@@ -106,6 +106,9 @@ jobs:
           .circleci/build_crdroid17.sh prep
 
       - name: Shallow sync crDroid 17.0, apply 3.18 patches, extract blobs, prune .repo
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
         run: .circleci/build_crdroid17.sh sync
 
       - name: Restore ccache fallback (GitHub Actions cache)
