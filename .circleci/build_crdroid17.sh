@@ -281,6 +281,7 @@ truncate_payload_dir() {
         find "${d}" -type f -size "${min_size}" \
             ! -name "Android.*" ! -name "*.bp" ! -name "*.bp.auto" ! -name "*.mk" ! -name "*.json" \
             ! -name "*.aconfig" ! -name "*.bzl" ! -name "BUILD*" ! -name "AndroidManifest.xml" \
+            ! -name "*.aidl" ! -name "*.proto" ! -name "*.hal" ! -name "*.sysprop" \
             ! -name "NOTICE*" ! -name "LICENSE*" ! -name "OWNERS" ! -name "TEST_MAPPING" ! -name "*.spdx*" \
             -exec truncate -s 0 {} + 2>/dev/null || true
     done
@@ -356,11 +357,19 @@ prune_unused_toolchains() {
 
 prune_git_for_unpatched_repos() {
     echo "[*] Pruning .git & .repo/project-objects for already-synced unpatched repos..."
-    python3 - "${WORKDIR}" << 'PY'
-import os, shutil, sys
+    mkdir -p "${ARTIFACTS_DIR}"
+    python3 - "${WORKDIR}" "${ARTIFACTS_DIR}/repo-revs.json" << 'PY'
+import json, os, shutil, subprocess, sys
 from pathlib import Path
 
 workdir = Path(sys.argv[1]).resolve()
+revs_path = Path(sys.argv[2])
+repo_revs = {}
+if revs_path.is_file():
+    try:
+        repo_revs = json.loads(revs_path.read_text())
+    except Exception:
+        repo_revs = {}
 keep_git_repos = {
     "build/soong",
     "build/blueprint",
@@ -392,6 +401,15 @@ if proj_root.is_dir():
         if proj_rel in keep_git_repos:
             continue
         wt_git = workdir / proj_rel / ".git"
+        try:
+            rev = subprocess.check_output(
+                ["git", "--git-dir", str(git_dir), "rev-parse", "HEAD"],
+                stderr=subprocess.DEVNULL, text=True
+            ).strip()
+            if rev:
+                repo_revs[proj_rel] = rev
+        except Exception:
+            pass
         if wt_git.is_symlink() or wt_git.is_file():
             wt_git.unlink(missing_ok=True)
             removed_work_git += 1
@@ -426,7 +444,8 @@ if obj_root.is_dir():
                 shutil.rmtree(objs_dir.parent, ignore_errors=True)
                 removed_obj_stores += 1
 
-print(f"[*] Pruned {removed_work_git} repo .git links and {removed_obj_stores} .repo/project-objects stores.")
+revs_path.write_text(json.dumps(repo_revs, sort_keys=True))
+print(f"[*] Pruned {removed_work_git} repo .git links and {removed_obj_stores} .repo/project-objects stores (recorded {len(repo_revs)} HEAD revisions).")
 PY
 }
 
@@ -763,6 +782,37 @@ sync_tree() {
     echo "[*] Saving pinned repo manifest snapshot..."
     if [ ! -s "${ARTIFACTS_DIR}/manifest-pinned.xml" ]; then
         repo manifest -r -o "${ARTIFACTS_DIR}/manifest-pinned.xml" 2>/dev/null || true
+    fi
+    if [ ! -s "${ARTIFACTS_DIR}/manifest-pinned.xml" ] && [ -s "${ARTIFACTS_DIR}/repo-revs.json" ]; then
+        local base_manifest="${ARTIFACTS_DIR}/manifest-base.xml"
+        repo manifest -o "${base_manifest}" 2>/dev/null || true
+        if [ -s "${base_manifest}" ]; then
+            python3 - "${WORKDIR}" "${base_manifest}" "${ARTIFACTS_DIR}/repo-revs.json" "${ARTIFACTS_DIR}/manifest-pinned.xml" << 'PY'
+import json, subprocess, sys, xml.etree.ElementTree as ET
+from pathlib import Path
+workdir, base_path, revs_path, out_path = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]), Path(sys.argv[4])
+revs = json.loads(revs_path.read_text())
+tree = ET.parse(base_path)
+root = tree.getroot()
+pinned = 0
+for proj in root.findall("project"):
+    rel = proj.attrib.get("path") or proj.attrib.get("name", "")
+    rev = revs.get(rel)
+    if not rev and (workdir / rel / ".git").exists():
+        try:
+            rev = subprocess.check_output(
+                ["git", "-C", str(workdir / rel), "rev-parse", "HEAD"],
+                stderr=subprocess.DEVNULL, text=True
+            ).strip()
+        except Exception:
+            rev = ""
+    if rev:
+        proj.set("revision", rev)
+        pinned += 1
+tree.write(out_path, encoding="utf-8", xml_declaration=True)
+print(f"[*] Synthesized pinned manifest ({pinned} projects pinned from repo-revs.json + kept repos).")
+PY
+        fi
     fi
 
     echo "[*] Pruning remaining .repo, .git metadata, extract temp, and non-build media payloads..."
