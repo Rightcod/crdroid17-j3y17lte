@@ -1552,9 +1552,10 @@ build_rom() {
     local combined_ninja="${WORKDIR}/out/combined-lineage_j3y17lte.ninja"
     set +e
     if [ "${restored_out}" = "true" ] && [ -s "${combined_ninja}" ] && [ -x "${WORKDIR}/prebuilts/build-tools/linux-x86/bin/ninja" ] && [ -d "${WORKDIR}/out/.path" ]; then
-        echo "[*] Launching ninja directly on ${combined_ninja} (bypassing soong_ui regeneration)..." | tee -a "${ARTIFACTS_DIR}/build.log"
+        echo "[*] Launching ninja directly on ${combined_ninja} (bypassing soong_ui regeneration & path_interposer)..." | tee -a "${ARTIFACTS_DIR}/build.log"
+        local direct_path="${WORKDIR}/prebuilts/build-tools/path/linux-x86:${WORKDIR}/prebuilts/build-tools/linux-x86/bin:${WORKDIR}/prebuilts/jdk/jdk21/linux-x86/bin:${PATH}"
         timeout --signal=INT --kill-after=60 "${remaining_secs}" \
-            env PATH="${WORKDIR}/out/.path:${PATH}" \
+            env PATH="${direct_path}" \
             TMPDIR="${WORKDIR}/out/soong/.temp" \
             "${WORKDIR}/prebuilts/build-tools/linux-x86/bin/ninja" \
             -j"${BUILD_JOBS}" -d keepdepfile -d keeprsp -w dupbuild=err \
